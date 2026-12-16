@@ -1,51 +1,66 @@
-# 🎥 Automated Twitch Clipping & Posting Tool (In Progress)
+# Twitch Clipper
 
-A Python-based tool that connects to the **Twitch Helix API** and **EventSub WebSocket** to monitor chat activity, detect high-engagement moments, and automatically create and manage clips for streamers.
+A local Python prototype that monitors a Twitch channel's chat through EventSub and detects sudden increases in chat activity. When clipping is enabled, it requests a Twitch clip at each detected spike.
 
-> 🚧 **Project Status:** In Active Development  
-> Current focus: real-time chat event streaming and OAuth integration.
+## What is implemented
 
----
+- Twitch user OAuth authorization with the scopes required for chat EventSub and clip creation
+- Twitch streamer lookup and live-status check
+- EventSub WebSocket connection with keepalive and reconnect handling
+- Rolling chat-volume spike detection
+- Cooldown protection so one busy moment does not create many clips
+- Optional Twitch clip requests
 
-## 🚀 Features (In Progress)
+The project does not yet download clips, send them to an AI editor, or upload them to Google Drive. Those are separate integrations that can be added after the Twitch capture loop is working reliably.
 
-### ✅ Implemented
-- **OAuth 2.0 Authentication:**  
-  Securely generates and refreshes access tokens for Twitch API requests using environment variables.
-- **Broadcaster Lookup:**  
-  Queries Twitch Helix endpoints to identify broadcaster IDs and channel metadata.
-- **Chat Event Listener:**  
-  Connects to Twitch **EventSub WebSocket** to receive real-time messages and events.
-- **Structured JSON Logging:**  
-  Parses and stores incoming chat messages for later analysis or AI processing.
+## Setup
 
-### 🧠 Planned
-- **Chat Spike Detection:**  
-  Detect bursts of chat activity or specific keywords to trigger clip creation.
-- **Automated Clip Creation:**  
-  Use Twitch’s **Create Clip** endpoint to automatically capture highlights.
-- **Cloud Storage Integration:**  
-  Upload and manage generated clips through AWS, Google Cloud, or Firebase/Firestore.
-- **AI Editing Integration:**  
-  Send created clips to an external **AI video editor** for automatic trimming, captioning, or highlight generation.
+1. Install Python 3.10 or newer.
+2. Create a Twitch application at <https://dev.twitch.tv/console/apps>.
+3. Set the application's OAuth redirect URL to exactly `http://localhost:3000`.
+4. Copy `.env.example` to `.env`.
+5. Add your Twitch client ID and client secret to `.env`.
+6. Install dependencies:
 
----
+   ```bash
+   python -m pip install -r requirements.txt
+   ```
 
-## 🧩 Tech Stack
+7. Authorize the Twitch account that will read chat and create clips:
 
-| Component | Description |
-|------------|-------------|
-| **Language** | Python |
-| **Libraries** | `requests`, `asyncio`, `websockets`, `dotenv`, `json` |
-| **APIs** | Twitch Helix API, EventSub WebSocket |
-| **Auth** | OAuth 2.0 (App and User tokens) |
-| **Planned Tools** | Cloud storage, external AI video editors |
+   ```bash
+   python main.py --auth
+   ```
 
----
+8. Test chat monitoring without creating clips:
 
-## ⚙️ Setup Instructions
+   ```bash
+   python main.py --streamer CHANNEL_NAME
+   ```
 
-### 1. Clone the Repository
-```bash
-git clone https://github.com/SamuelPechan/twitch-clipping-bot.git
-cd twitch-clipping-bot
+9. Enable Twitch clip requests only after the monitor is behaving as expected:
+
+   ```bash
+   python main.py --streamer CHANNEL_NAME --enable-clipping
+   ```
+
+The account being authorized must be allowed to create clips for the channel. Twitch creates clips asynchronously, so a successful API request means the clip was requested; it does not guarantee that the final clip has finished processing.
+
+## Configuration
+
+All settings can be placed in `.env`. The most important detection values are:
+
+- `CHAT_SPIKE_WINDOW_SECONDS`: recent period used to measure activity.
+- `CHAT_BASELINE_WINDOW_SECONDS`: older rolling period used as the baseline.
+- `CHAT_SPIKE_MULTIPLIER`: how much higher recent activity must be than baseline.
+- `MIN_MESSAGES_FOR_SPIKE`: minimum recent messages before a spike can trigger.
+- `CLIP_COOLDOWN_SECONDS`: minimum time between clip requests.
+
+Use `--log-level DEBUG` to see individual chat messages while testing.
+
+## Twitch documentation
+
+- [Getting OAuth access tokens](https://dev.twitch.tv/docs/authentication/getting-tokens-oauth)
+- [Channel chat EventSub](https://dev.twitch.tv/docs/eventsub/reference/chat/)
+- [Handling EventSub WebSocket events](https://dev.twitch.tv/docs/eventsub/handling-websocket-events/)
+- [Create Clip API](https://dev.twitch.tv/docs/api/reference/#create-clip)
