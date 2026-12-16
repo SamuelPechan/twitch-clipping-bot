@@ -10,8 +10,23 @@ A local Python prototype that monitors a Twitch channel's chat through EventSub 
 - Rolling chat-volume spike detection
 - Cooldown protection so one busy moment does not create many clips
 - Optional Twitch clip requests
+- Private browser dashboard for one authorized Twitch account
 
 The project does not yet download clips, send them to an AI editor, or upload them to Google Drive. Those are separate integrations that can be added after the Twitch capture loop is working reliably.
+
+## Browser dashboard
+
+The hosted dashboard is the easiest way to use the project. It is private by default: only the Twitch account named by `OWNER_TWITCH_LOGIN` can authorize it.
+
+Run it locally with:
+
+```bash
+uvicorn web_app:app --reload
+```
+
+Then open <http://localhost:8000>, connect Twitch, and enter the streamer you want to monitor. The dashboard can start or stop monitoring, change spike thresholds, and enable clip requests without editing Python files.
+
+For a hosted deployment, set `WEB_REDIRECT_URI` to the exact public callback URL, set the matching redirect URL in the Twitch Developer Console, and add `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET`, and `OWNER_TWITCH_LOGIN` as private service variables. Keep the SQLite database on persistent storage if the host supports it.
 
 ## Setup
 

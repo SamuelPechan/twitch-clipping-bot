@@ -25,6 +25,70 @@ class TokenError(RuntimeError):
     """Raised when Twitch authentication cannot be completed."""
 
 
+class OAuthClient:
+    """Twitch OAuth client for the hosted dashboard callback flow."""
+
+    def __init__(self, client_id: str, client_secret: str, redirect_uri: str) -> None:
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.redirect_uri = redirect_uri
+
+    def authorization_url(self, state: str, scopes: tuple[str, ...] = DEFAULT_SCOPES) -> str:
+        query = urllib.parse.urlencode(
+            {
+                "client_id": self.client_id,
+                "redirect_uri": self.redirect_uri,
+                "response_type": "code",
+                "scope": " ".join(scopes),
+                "state": state,
+            }
+        )
+        return f"{TWITCH_AUTHORIZE_URL}?{query}"
+
+    @staticmethod
+    def _response_data(response: requests.Response) -> dict[str, Any]:
+        try:
+            data = response.json()
+        except ValueError:
+            data = {}
+        if response.status_code != 200:
+            try:
+                detail = data.get("message", response.text)
+            except AttributeError:
+                detail = response.text
+            raise TokenError(
+                f"Twitch authentication failed ({response.status_code}): {detail}"
+            )
+        return data
+
+    def exchange_code(self, code: str) -> dict[str, Any]:
+        response = requests.post(
+            TWITCH_TOKEN_URL,
+            data={
+                "client_id": self.client_id,
+                "client_secret": self.client_secret,
+                "code": code,
+                "grant_type": "authorization_code",
+                "redirect_uri": self.redirect_uri,
+            },
+            timeout=30,
+        )
+        return self._response_data(response)
+
+    def refresh(self, refresh_token: str) -> dict[str, Any]:
+        response = requests.post(
+            TWITCH_TOKEN_URL,
+            data={
+                "client_id": self.client_id,
+                "client_secret": self.client_secret,
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+            },
+            timeout=30,
+        )
+        return self._response_data(response)
+
+
 class _OAuthCallbackHandler(http.server.BaseHTTPRequestHandler):
     """Capture the OAuth callback without printing a request log for every hit."""
 

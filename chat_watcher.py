@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -73,6 +74,7 @@ class ChatWatcher:
         clip_title: str = "Chat spike",
         clip_cooldown_seconds: int = 120,
         enable_clipping: bool = False,
+        event_callback: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> None:
         self.api = api
         self.broadcaster = broadcaster
@@ -82,8 +84,13 @@ class ChatWatcher:
         self.clip_title = clip_title
         self.clip_cooldown_seconds = clip_cooldown_seconds
         self.enable_clipping = enable_clipping
+        self.event_callback = event_callback
         self.connection: Any = None
         self.last_clip_at = 0.0
+
+    async def _emit_event(self, event: dict[str, Any]) -> None:
+        if self.event_callback:
+            await self.event_callback(event)
 
     async def _subscribe(self, session_message: dict[str, Any]) -> None:
         status, _ = self.api.subscribe_to_chat(
@@ -117,6 +124,16 @@ class ChatWatcher:
             self.detector.spike_window_seconds,
             spike.baseline_messages_per_second,
         )
+        await self._emit_event(
+            {
+                "type": "spike",
+                "recent_messages": spike.recent_messages,
+                "baseline_messages_per_second": round(
+                    spike.baseline_messages_per_second, 3
+                ),
+                "message": chat_message,
+            }
+        )
         self.last_clip_at = now
 
         if not self.enable_clipping:
@@ -130,6 +147,13 @@ class ChatWatcher:
             duration=self.clip_duration,
         )
         logger.info("Clip requested: %s", clip.get("edit_url") or clip.get("id"))
+        await self._emit_event(
+            {
+                "type": "clip",
+                "clip_id": clip.get("id"),
+                "edit_url": clip.get("edit_url"),
+            }
+        )
 
     async def _handle_revocation(self, message: dict[str, Any]) -> None:
         payload = message.get("payload", {})
