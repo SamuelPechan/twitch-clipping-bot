@@ -1,0 +1,220 @@
+"""Free-first VOD utilities powered by the local FFmpeg installation.
+
+The first version deliberately avoids a paid AI dependency. It gives the app a
+real media workflow now and leaves the highlight detector behind a small,
+replaceable function that can later use a local model or an API.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+
+class VideoProcessingError(RuntimeError):
+    """Raised when FFmpeg cannot inspect or render a video."""
+
+
+VIDEO_EXTENSIONS = {
+    ".mp4",
+    ".mov",
+    ".mkv",
+    ".webm",
+    ".avi",
+    ".m4v",
+}
+
+
+def _run(command: list[str]) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError as exc:
+        raise VideoProcessingError(
+            "FFmpeg is not installed. Install FFmpeg before processing videos."
+        ) from exc
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or "FFmpeg failed.").strip()
+        raise VideoProcessingError(detail[-1200:]) from exc
+
+
+def probe_media(path: Path) -> dict[str, Any]:
+    """Return basic media metadata using ffprobe."""
+
+    result = _run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration,format_name,size",
+            "-of",
+            "json",
+            str(path),
+        ]
+    )
+    try:
+        format_data = json.loads(result.stdout).get("format", {})
+        duration = float(format_data.get("duration", 0))
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise VideoProcessingError("FFprobe returned invalid media metadata.") from exc
+    if duration <= 0:
+        raise VideoProcessingError("The uploaded file has no readable video duration.")
+    return {
+        "duration_seconds": round(duration, 3),
+        "format": format_data.get("format_name"),
+        "size_bytes": int(format_data.get("size") or path.stat().st_size),
+    }
+
+
+def candidate_windows(
+    duration_seconds: float,
+    *,
+    clip_length: float = 30,
+    count: int = 3,
+) -> list[dict[str, float | str]]:
+    """Suggest evenly distributed windows until an AI scorer is added.
+
+    These are intentionally described as starting points in the UI, not as
+    claims that the moments are genuinely highlights.
+    """
+
+    duration = max(0.0, float(duration_seconds))
+    length = min(max(5.0, float(clip_length)), 60.0, duration)
+    if length <= 0:
+        return []
+    if duration <= length:
+        return [{"start_seconds": 0.0, "duration_seconds": round(length, 3), "label": "Full video"}]
+
+    anchors = [0.25, 0.5, 0.75][: max(1, min(count, 3))]
+    latest_start = duration - length
+    return [
+        {
+            "start_seconds": round(min(latest_start, max(0.0, duration * anchor - length / 2)), 3),
+            "duration_seconds": round(length, 3),
+            "label": f"Suggested moment {index}",
+        }
+        for index, anchor in enumerate(anchors, start=1)
+    ]
+
+
+def _font_file() -> str | None:
+    for candidate in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+    ):
+        if Path(candidate).exists():
+            return candidate
+    return None
+
+
+def render_clip(
+    source: Path,
+    output: Path,
+    *,
+    start_seconds: float,
+    duration_seconds: float,
+    orientation: str = "vertical",
+    caption: str = "",
+) -> dict[str, Any]:
+    """Render a social-ready clip with FFmpeg."""
+
+    if orientation not in {"vertical", "landscape"}:
+        raise VideoProcessingError("Orientation must be vertical or landscape.")
+    start = max(0.0, float(start_seconds))
+    # The UI requests at least five seconds, but a short test upload may be
+    # shorter. FFmpeg can still render that media without padding it.
+    duration = min(max(0.5, float(duration_seconds)), 60.0)
+    output.parent.mkdir(parents=True, exist_ok=True)
+
+    if orientation == "vertical":
+        video_filter = (
+            "scale=720:1280:force_original_aspect_ratio=increase,"
+            "crop=720:1280"
+        )
+    else:
+        video_filter = "scale=1280:-2:force_original_aspect_ratio=decrease"
+
+    caption_file: Path | None = None
+    if caption.strip() and _font_file():
+        caption_file = output.with_suffix(".caption.txt")
+        caption_file.write_text(caption.strip(), encoding="utf-8")
+        escaped_caption_file = str(caption_file).replace("\\", "/").replace(":", "\\:")
+        video_filter += (
+            f",drawtext=fontfile='{_font_file()}':textfile='{escaped_caption_file}'"
+            ":fontcolor=white:fontsize=38:line_spacing=8:" 
+            "x=(w-text_w)/2:y=h-text_h-70:box=1:boxcolor=black@0.65:boxborderw=18"
+        )
+
+    command = [
+        "ffmpeg",
+        "-y",
+        "-ss",
+        str(start),
+        "-i",
+        str(source),
+        "-t",
+        str(duration),
+        "-vf",
+        video_filter,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "27",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        str(output),
+    ]
+    try:
+        _run(command)
+    finally:
+        if caption_file:
+            caption_file.unlink(missing_ok=True)
+
+    if not output.exists() or output.stat().st_size == 0:
+        raise VideoProcessingError("FFmpeg did not produce a usable clip.")
+    return {
+        "size_bytes": output.stat().st_size,
+        "orientation": orientation,
+        "start_seconds": round(start, 3),
+        "duration_seconds": round(duration, 3),
+    }
+
+
+def copy_upload(source, destination: Path, max_bytes: int) -> int:
+    """Copy an UploadFile-like object while enforcing a size limit."""
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    total = 0
+    with destination.open("wb") as target:
+        while True:
+            chunk = source.file.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                destination.unlink(missing_ok=True)
+                raise VideoProcessingError(
+                    f"The video is too large. The current limit is {max_bytes // (1024 * 1024)} MB."
+                )
+            target.write(chunk)
+    return total
+
+
+def remove_media(path: Path) -> None:
+    """Remove a media file if it exists."""
+
+    if path.exists():
+        path.unlink()

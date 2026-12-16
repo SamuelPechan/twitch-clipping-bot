@@ -11,20 +11,30 @@ import os
 import secrets
 import sqlite3
 import time
+import uuid
 from collections import deque
 from pathlib import Path
 from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
 
 from chat_watcher import ChatSpikeDetector, ChatWatcher
 from get_streamer import TwitchAPI, TwitchAPIError
 from get_token import DEFAULT_SCOPES, OAuthClient, TokenError
+from vod_studio import (
+    VIDEO_EXTENSIONS,
+    VideoProcessingError,
+    candidate_windows,
+    copy_upload,
+    probe_media,
+    remove_media,
+    render_clip,
+)
 
 
 load_dotenv()
@@ -43,6 +53,10 @@ WEB_REDIRECT_URI = os.getenv(
 DATABASE_PATH = Path(
     os.getenv("DATABASE_PATH", "data/twitch_clipper.db")
 )
+MEDIA_ROOT = Path(os.getenv("MEDIA_ROOT", "data/media"))
+UPLOAD_ROOT = MEDIA_ROOT / "uploads"
+RENDER_ROOT = MEDIA_ROOT / "renders"
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(500 * 1024 * 1024)))
 APP_SECRET = os.getenv("APP_SECRET_KEY") or CLIENT_SECRET or "development-only-secret"
 
 
@@ -101,6 +115,126 @@ class TokenStore:
         self.connection.commit()
 
 
+class MediaStore:
+    """Small SQLite catalog for uploaded VODs and rendered clips."""
+
+    def __init__(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.connection = sqlite3.connect(str(path), check_same_thread=False)
+        self.connection.row_factory = sqlite3.Row
+        self.connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS vods (
+                id TEXT PRIMARY KEY,
+                filename TEXT NOT NULL,
+                path TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                duration_seconds REAL NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS renders (
+                id TEXT PRIMARY KEY,
+                vod_id TEXT NOT NULL REFERENCES vods(id),
+                filename TEXT NOT NULL,
+                path TEXT NOT NULL,
+                start_seconds REAL NOT NULL,
+                duration_seconds REAL NOT NULL,
+                orientation TEXT NOT NULL,
+                caption TEXT NOT NULL DEFAULT '',
+                size_bytes INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            """
+        )
+        self.connection.commit()
+
+    def add_vod(
+        self,
+        *,
+        vod_id: str,
+        filename: str,
+        path: Path,
+        size_bytes: int,
+        duration_seconds: float,
+    ) -> dict[str, Any]:
+        self.connection.execute(
+            "INSERT INTO vods (id, filename, path, size_bytes, duration_seconds, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (vod_id, filename, str(path), size_bytes, duration_seconds, int(time.time())),
+        )
+        self.connection.commit()
+        return self.get_vod(vod_id)  # type: ignore[return-value]
+
+    def get_vod(self, vod_id: str) -> dict[str, Any] | None:
+        row = self.connection.execute("SELECT * FROM vods WHERE id = ?", (vod_id,)).fetchone()
+        if not row:
+            return None
+        vod = dict(row)
+        renders = self.connection.execute(
+            "SELECT id, filename, path, start_seconds, duration_seconds, orientation, caption, "
+            "size_bytes, created_at FROM renders WHERE vod_id = ? ORDER BY created_at DESC",
+            (vod_id,),
+        ).fetchall()
+        vod["renders"] = [dict(render) for render in renders]
+        return vod
+
+    def list_vods(self) -> list[dict[str, Any]]:
+        rows = self.connection.execute("SELECT id FROM vods ORDER BY created_at DESC").fetchall()
+        vods: list[dict[str, Any]] = []
+        for row in rows:
+            vod = self.get_vod(row[0])
+            if vod:
+                vods.append(vod)
+        return vods
+
+    def get_render(self, render_id: str) -> dict[str, Any] | None:
+        row = self.connection.execute(
+            "SELECT * FROM renders WHERE id = ?", (render_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def add_render(
+        self,
+        *,
+        render_id: str,
+        vod_id: str,
+        filename: str,
+        path: Path,
+        start_seconds: float,
+        duration_seconds: float,
+        orientation: str,
+        caption: str,
+        size_bytes: int,
+    ) -> dict[str, Any]:
+        self.connection.execute(
+            "INSERT INTO renders (id, vod_id, filename, path, start_seconds, duration_seconds, "
+            "orientation, caption, size_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                render_id,
+                vod_id,
+                filename,
+                str(path),
+                start_seconds,
+                duration_seconds,
+                orientation,
+                caption,
+                size_bytes,
+                int(time.time()),
+            ),
+        )
+        self.connection.commit()
+        return self.get_render(render_id)  # type: ignore[return-value]
+
+    def delete_vod(self, vod_id: str) -> dict[str, Any] | None:
+        vod = self.get_vod(vod_id)
+        if not vod:
+            return None
+        self.connection.execute("DELETE FROM renders WHERE vod_id = ?", (vod_id,))
+        self.connection.execute("DELETE FROM vods WHERE id = ?", (vod_id,))
+        self.connection.commit()
+        return vod
+
+
 class MonitorRequest(BaseModel):
     streamer: str = Field(min_length=1, max_length=100)
     enable_clipping: bool = False
@@ -112,9 +246,19 @@ class MonitorRequest(BaseModel):
     clip_duration_seconds: float = Field(default=30, ge=5, le=60)
 
 
+class RenderRequest(BaseModel):
+    start_seconds: float = Field(default=0, ge=0)
+    duration_seconds: float = Field(default=30, ge=5, le=60)
+    orientation: str = Field(default="vertical", pattern="^(vertical|landscape)$")
+    caption: str = Field(default="", max_length=180)
+
+
 app = FastAPI(title="Private Twitch Clipper")
 app.add_middleware(SessionMiddleware, secret_key=APP_SECRET, same_site="lax")
 token_store = TokenStore(DATABASE_PATH, APP_SECRET)
+media_store = MediaStore(DATABASE_PATH)
+UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
+RENDER_ROOT.mkdir(parents=True, exist_ok=True)
 oauth_states: set[str] = set()
 monitor_task: asyncio.Task[Any] | None = None
 monitor_state: dict[str, Any] = {
@@ -255,6 +399,151 @@ async def status(request: Request) -> dict[str, Any]:
     }
 
 
+def _public_vod(vod: dict[str, Any]) -> dict[str, Any]:
+    public = {
+        key: value
+        for key, value in vod.items()
+    }
+    public.pop("path", None)
+    public["download_url"] = f"/api/vods/{vod['id']}/download"
+    public["renders"] = [
+        {
+            key: value
+            for key, value in render.items()
+            if key != "path"
+        }
+        | {"download_url": f"/api/renders/{render['id']}/download"}
+        for render in vod.get("renders", [])
+    ]
+    return public
+
+
+@app.get("/api/vods")
+async def list_vods(request: Request) -> dict[str, Any]:
+    await _require_credentials(request)
+    return {"vods": [_public_vod(vod) for vod in media_store.list_vods()]}
+
+
+@app.post("/api/vods/upload")
+async def upload_vod(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+    await _require_credentials(request)
+    original_name = file.filename or "uploaded-video.mp4"
+    extension = Path(original_name).suffix.lower()
+    if extension not in VIDEO_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported video type. Use: {', '.join(sorted(VIDEO_EXTENSIONS))}",
+        )
+
+    vod_id = uuid.uuid4().hex
+    destination = UPLOAD_ROOT / f"{vod_id}{extension}"
+    try:
+        size_bytes = await asyncio.to_thread(copy_upload, file, destination, MAX_UPLOAD_BYTES)
+        metadata = await asyncio.to_thread(probe_media, destination)
+        vod = media_store.add_vod(
+            vod_id=vod_id,
+            filename=original_name,
+            path=destination,
+            size_bytes=size_bytes,
+            duration_seconds=metadata["duration_seconds"],
+        )
+    except VideoProcessingError as exc:
+        destination.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        await file.close()
+    return {"vod": _public_vod(vod)}
+
+
+@app.post("/api/vods/{vod_id}/scan")
+async def scan_vod(request: Request, vod_id: str) -> dict[str, Any]:
+    await _require_credentials(request)
+    vod = media_store.get_vod(vod_id)
+    if not vod or not Path(vod["path"]).exists():
+        raise HTTPException(status_code=404, detail="VOD not found.")
+    return {
+        "vod_id": vod_id,
+        "mode": "free-fallback",
+        "message": "These are starting points until we add a local highlight model.",
+        "candidates": candidate_windows(vod["duration_seconds"]),
+    }
+
+
+@app.post("/api/vods/{vod_id}/render")
+async def render_vod(
+    request: Request, vod_id: str, settings: RenderRequest
+) -> dict[str, Any]:
+    await _require_credentials(request)
+    vod = media_store.get_vod(vod_id)
+    if not vod or not Path(vod["path"]).exists():
+        raise HTTPException(status_code=404, detail="VOD not found.")
+    if settings.start_seconds >= vod["duration_seconds"]:
+        raise HTTPException(status_code=400, detail="The start time is beyond the VOD length.")
+
+    render_id = uuid.uuid4().hex
+    output = RENDER_ROOT / f"{render_id}.mp4"
+    try:
+        metadata = await asyncio.to_thread(
+            render_clip,
+            Path(vod["path"]),
+            output,
+            start_seconds=settings.start_seconds,
+            duration_seconds=min(
+                settings.duration_seconds,
+                vod["duration_seconds"] - settings.start_seconds,
+            ),
+            orientation=settings.orientation,
+            caption=settings.caption,
+        )
+    except VideoProcessingError as exc:
+        output.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    render = media_store.add_render(
+        render_id=render_id,
+        vod_id=vod_id,
+        filename=f"{Path(vod['filename']).stem}-{settings.orientation}-{render_id[:8]}.mp4",
+        path=output,
+        start_seconds=metadata["start_seconds"],
+        duration_seconds=metadata["duration_seconds"],
+        orientation=settings.orientation,
+        caption=settings.caption.strip(),
+        size_bytes=metadata["size_bytes"],
+    )
+    return {"render": render | {"download_url": f"/api/renders/{render_id}/download"}}
+
+
+@app.get("/api/vods/{vod_id}/download")
+async def download_vod(request: Request, vod_id: str) -> FileResponse:
+    await _require_credentials(request)
+    vod = media_store.get_vod(vod_id)
+    if not vod or not Path(vod["path"]).exists():
+        raise HTTPException(status_code=404, detail="VOD not found.")
+    return FileResponse(vod["path"], filename=vod["filename"], media_type="video/mp4")
+
+
+@app.delete("/api/vods/{vod_id}")
+async def delete_vod(request: Request, vod_id: str) -> dict[str, bool]:
+    await _require_credentials(request)
+    vod = media_store.delete_vod(vod_id)
+    if not vod:
+        raise HTTPException(status_code=404, detail="VOD not found.")
+    remove_media(Path(vod["path"]))
+    for render in vod.get("renders", []):
+        if render.get("path"):
+            remove_media(Path(render["path"]))
+    return {"ok": True}
+
+
+@app.get("/api/renders/{render_id}/download")
+async def download_render(request: Request, render_id: str) -> FileResponse:
+    await _require_credentials(request)
+    render = media_store.get_render(render_id)
+    if not render or not Path(render["path"]).exists():
+        raise HTTPException(status_code=404, detail="Rendered clip not found.")
+    return FileResponse(render["path"], filename=render["filename"], media_type="video/mp4")
+
+
 @app.post("/api/monitor/start")
 async def start_monitor(request: Request, settings: MonitorRequest) -> dict[str, Any]:
     global monitor_task
@@ -347,7 +636,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Twitch Clipper</title>
+  <title>Stream Content Studio</title>
   <style>
     :root { color-scheme: dark; --bg:#0d1117; --panel:#161b22; --line:#30363d; --text:#f0f6fc; --muted:#8b949e; --accent:#9147ff; --green:#3fb950; --red:#f85149; }
     * { box-sizing:border-box; } body { margin:0; background:radial-gradient(circle at top,#22163c 0,#0d1117 38%); color:var(--text); font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif; }
@@ -361,11 +650,18 @@ DASHBOARD_HTML = r"""<!doctype html>
     button:disabled { opacity:.45; cursor:not-allowed; } .status { display:flex; align-items:center; gap:9px; color:var(--muted); } .dot { width:10px; height:10px; background:var(--muted); border-radius:50%; } .dot.on { background:var(--green); box-shadow:0 0 12px var(--green); }
     .hidden { display:none !important; } .notice { border:1px solid #6345a3; background:#271a40; padding:14px; border-radius:10px; color:#decfff; } ul { padding:0; margin:0; list-style:none; } li { padding:9px 0; border-bottom:1px solid #21262d; color:var(--muted); } li strong { color:var(--text); }
     .check { display:flex; align-items:center; gap:9px; margin-top:14px; color:var(--text); } .check input { width:auto; } .small { font-size:12px; }
+    .file-row { display:flex; gap:10px; align-items:end; flex-wrap:wrap; } .file-row input { flex:1; min-width:220px; }
+    .vod-card { border:1px solid var(--line); border-radius:10px; padding:14px; margin-top:12px; background:#0d1117; }
+    .vod-card header { margin:0 0 8px; align-items:center; } .vod-card h3 { margin:0; font-size:16px; }
+    .muted { color:var(--muted); } .candidate-row { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
+    .candidate-row button { font-size:12px; padding:7px 10px; background:#30363d; }
+    .render-form { border-top:1px solid var(--line); margin-top:14px; padding-top:12px; }
+    .download-list { margin-top:10px; } .download-list a { color:#c9a7ff; margin-right:12px; font-size:13px; }
     @media (max-width:760px) { .grid { grid-template-columns:1fr; } .wide { grid-column:auto; } header { align-items:flex-start; flex-direction:column; } }
   </style>
 </head>
 <body><main>
-  <header><div><div class="eyebrow">Private dashboard</div><h1>Twitch Clipper</h1><p>Monitor chat activity and capture high-energy moments.</p></div><div id="account"></div></header>
+  <header><div><div class="eyebrow">Private creator studio</div><h1>Stream Content Studio</h1><p>Turn your stream footage into social-ready clips.</p></div><div id="account"></div></header>
   <div id="connect" class="panel notice"><h2>Connect your Twitch account</h2><p>Sign in as <strong>roboticsam</strong> to unlock your private dashboard. Your Twitch credentials never enter this page.</p><a class="button" href="/auth/login">Connect with Twitch</a></div>
   <section id="dashboard" class="hidden"><div class="grid">
     <div class="panel"><div class="status"><span id="dot" class="dot"></span><span id="statusText">Not monitoring</span></div><h2 style="margin-top:22px">Monitor settings</h2>
@@ -377,25 +673,46 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="actions"><button id="start">Start monitoring</button><button id="stop" class="danger" disabled>Stop</button><button id="logout" class="secondary">Disconnect</button></div>
     </div>
     <div class="panel"><h2>Current activity</h2><p id="targetInfo">No channel selected.</p><ul id="activity"><li>No activity yet.</li></ul></div>
+    <div class="panel wide"><h2>Free VOD Studio</h2><p>Upload a short VOD, choose a starting point, and render a vertical clip locally with FFmpeg. This first version does not call a paid AI service.</p>
+      <form id="uploadForm"><div class="file-row"><div style="flex:1"><label for="vodFile">Video file</label><input id="vodFile" type="file" accept="video/mp4,video/quicktime,video/webm,video/x-matroska,video/x-msvideo"></div><button type="submit">Upload VOD</button></div></form>
+      <p id="uploadStatus" class="small"></p><div id="vodLibrary"><p class="muted">No videos uploaded yet.</p></div>
+      <div id="editor" class="render-form hidden"><h3>Render a clip</h3><div class="two"><div><label for="clipStart">Start time (seconds)</label><input id="clipStart" type="number" min="0" step="0.1" value="0"></div><div><label for="clipLength">Length (5–60 seconds)</label><input id="clipLength" type="number" min="5" max="60" value="30"></div></div><div class="two"><div><label for="orientation">Format</label><select id="orientation" style="width:100%;padding:11px 12px;border-radius:8px;border:1px solid var(--line);background:#0d1117;color:var(--text)"><option value="vertical">Vertical 9:16</option><option value="landscape">Landscape 16:9</option></select></div><div><label for="caption">Caption overlay (optional)</label><input id="caption" maxlength="180" placeholder="Add a hook or caption"></div></div><div class="actions"><button id="renderClip" type="button">Render clip</button><button id="cancelEditor" type="button" class="secondary">Cancel</button></div><p id="renderStatus" class="small"></p></div>
+    </div>
   </div></section>
 </main>
 <script>
 const $ = id => document.getElementById(id);
 function setVisible(id, visible) { $(id).classList.toggle('hidden', !visible); }
 function eventText(item) { if (item.type === 'spike') return `Chat spike: ${item.recent_messages} messages`; if (item.type === 'clip') return `Clip requested: ${item.edit_url || item.clip_id}`; return item.message || item.type; }
+let selectedVodId = null;
+let libraryLoaded = false;
+function formatBytes(bytes) { if (!bytes) return '0 B'; const units=['B','KB','MB','GB']; const index=Math.min(Math.floor(Math.log(bytes)/Math.log(1024)), units.length-1); return `${(bytes/1024**index).toFixed(index ? 1 : 0)} ${units[index]}`; }
+function renderVods(vods) {
+  const library=$('vodLibrary'); library.replaceChildren();
+  if (!vods.length) { library.innerHTML='<p class="muted">No videos uploaded yet.</p>'; return; }
+  vods.forEach(vod => { const card=document.createElement('div'); card.className='vod-card'; const title=document.createElement('h3'); title.textContent=vod.filename; const meta=document.createElement('p'); meta.className='small muted'; meta.textContent=`${formatBytes(vod.size_bytes)} · ${Math.round(vod.duration_seconds)} seconds`; const actions=document.createElement('div'); actions.className='actions'; const scan=document.createElement('button'); scan.className='secondary'; scan.textContent='Suggest moments'; scan.onclick=()=>scanVod(vod.id, card); const download=document.createElement('a'); download.className='button'; download.href=vod.download_url; download.textContent='Download source'; const remove=document.createElement('button'); remove.className='danger'; remove.textContent='Delete'; remove.onclick=()=>deleteVod(vod.id); actions.append(scan,download,remove); card.append(title,meta,actions); const downloads=document.createElement('div'); downloads.className='download-list'; (vod.renders||[]).forEach(rendered=>{ const link=document.createElement('a'); link.href=rendered.download_url; link.textContent=`Download ${rendered.orientation} clip`; downloads.append(link); }); card.append(downloads); library.append(card); });
+}
+async function refreshVods() { const response=await fetch('/api/vods'); if(response.ok) renderVods((await response.json()).vods); }
+async function deleteVod(vodId) { if(!confirm('Delete this VOD and its rendered clips?')) return; const response=await fetch(`/api/vods/${vodId}`,{method:'DELETE'}); if(!response.ok){alert((await response.json()).detail||'Could not delete VOD.');return;} if(selectedVodId===vodId) cancelEditor(); await refreshVods(); }
+async function scanVod(vodId, card) { const response=await fetch(`/api/vods/${vodId}/scan`,{method:'POST'}); if(!response.ok){alert((await response.json()).detail||'Could not scan video.');return;} const data=await response.json(); selectedVodId=vodId; const row=document.createElement('div'); row.className='candidate-row'; const note=document.createElement('p'); note.className='small muted'; note.textContent=data.message; card.append(note,row); data.candidates.forEach(candidate=>{ const button=document.createElement('button'); button.textContent=`${candidate.label} · ${candidate.start_seconds}s`; button.onclick=()=>{ $('clipStart').value=candidate.start_seconds; $('clipLength').value=candidate.duration_seconds; $('editor').classList.remove('hidden'); $('renderStatus').textContent=''; $('editor').scrollIntoView({behavior:'smooth',block:'nearest'}); }; row.append(button); }); }
 function render(data) {
   setVisible('connect', !data.authenticated); setVisible('dashboard', data.authenticated);
-  if (!data.authenticated) return;
+  if (!data.authenticated) { libraryLoaded=false; return; }
   $('account').textContent = `Connected as @${data.user.login}`;
   const running = data.monitor.running; $('dot').classList.toggle('on', running); $('statusText').textContent = running ? `Monitoring ${data.monitor.target}` : 'Not monitoring';
   $('targetInfo').textContent = running ? `${data.monitor.target} · ${data.monitor.live ? 'live' : 'currently offline'}` : 'No channel selected.';
   $('start').disabled = running; $('stop').disabled = !running;
   const activity = $('activity'); activity.replaceChildren();
   (data.activity.length ? data.activity : [{time:'',message:'No activity yet.'}]).forEach(item => { const li=document.createElement('li'); const strong=document.createElement('strong'); strong.textContent=item.time ? `${item.time} ` : ''; li.append(strong, document.createTextNode(eventText(item))); activity.appendChild(li); });
+  if (!libraryLoaded) { libraryLoaded=true; refreshVods(); }
 }
 async function refresh() { const response = await fetch('/api/status'); render(await response.json()); }
+async function uploadVod(event) { event.preventDefault(); const file=$('vodFile').files[0]; if(!file){$('uploadStatus').textContent='Choose a video first.';return;} const form=new FormData(); form.append('file',file); $('uploadStatus').textContent='Uploading and checking the video…'; const response=await fetch('/api/vods/upload',{method:'POST',body:form}); const data=await response.json(); if(!response.ok){$('uploadStatus').textContent=data.detail||'Upload failed.';return;} $('uploadStatus').textContent='Uploaded. Choose Suggest moments below.'; $('uploadForm').reset(); await refreshVods(); }
+async function renderClip() { if(!selectedVodId){$('renderStatus').textContent='Choose a VOD first.';return;} $('renderStatus').textContent='Rendering with FFmpeg…'; const payload={start_seconds:Number($('clipStart').value),duration_seconds:Number($('clipLength').value),orientation:$('orientation').value,caption:$('caption').value}; const response=await fetch(`/api/vods/${selectedVodId}/render`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}); const data=await response.json(); if(!response.ok){$('renderStatus').textContent=data.detail||'Render failed.';return;} $('renderStatus').innerHTML=`Finished. <a href="${data.render.download_url}">Download your clip</a>`; await refreshVods(); }
+function cancelEditor() { selectedVodId=null; $('editor').classList.add('hidden'); $('renderStatus').textContent=''; }
 async function start() { const payload={streamer:$('streamer').value,enable_clipping:$('clipping').checked,spike_window_seconds:Number($('window').value),baseline_window_seconds:Number($('baseline').value),spike_multiplier:Number($('multiplier').value),minimum_messages:Number($('minimum').value),cooldown_seconds:Number($('cooldown').value),clip_duration_seconds:Number($('duration').value)}; const response=await fetch('/api/monitor/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}); if(!response.ok) alert((await response.json()).detail || 'Could not start monitor.'); await refresh(); }
 async function stop() { await fetch('/api/monitor/stop',{method:'POST'}); await refresh(); }
 async function logout() { await fetch('/api/logout',{method:'POST'}); await refresh(); }
 $('start').addEventListener('click', start); $('stop').addEventListener('click', stop); $('logout').addEventListener('click', logout); refresh(); setInterval(refresh, 5000);
+$('uploadForm').addEventListener('submit', uploadVod); $('renderClip').addEventListener('click', renderClip); $('cancelEditor').addEventListener('click', cancelEditor);
 </script></body></html>"""

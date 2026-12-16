@@ -1,6 +1,6 @@
-# Twitch Clipper
+# Stream Content Studio
 
-A local Python prototype that monitors a Twitch channel's chat through EventSub and detects sudden increases in chat activity. When clipping is enabled, it requests a Twitch clip at each detected spike.
+A free-first Python prototype for turning streamer footage into social-ready clips. The private dashboard now includes a small VOD Studio powered by local FFmpeg, alongside the original Twitch chat-spike monitor.
 
 ## What is implemented
 
@@ -9,10 +9,15 @@ A local Python prototype that monitors a Twitch channel's chat through EventSub 
 - EventSub WebSocket connection with keepalive and reconnect handling
 - Rolling chat-volume spike detection
 - Cooldown protection so one busy moment does not create many clips
-- Optional Twitch clip requests
+- Optional Twitch clip requests for channels where the authorized account has permission
 - Private browser dashboard for one authorized Twitch account
+- VOD upload catalog stored in SQLite
+- Free fallback moment suggestions
+- Vertical 9:16 or landscape 16:9 FFmpeg rendering
+- Optional caption/hook overlay
+- Downloadable rendered clips
 
-The project does not yet download clips, send them to an AI editor, or upload them to Google Drive. Those are separate integrations that can be added after the Twitch capture loop is working reliably.
+The first VOD Studio intentionally does not call a paid AI service. Its moment suggestions are evenly distributed starting points, and its caption field is a simple overlay. This gives us a working free media pipeline before adding a local or hosted highlight model, automatic transcription, Google Drive export, billing, or mobile support.
 
 ## Browser dashboard
 
@@ -24,13 +29,18 @@ Run it locally with:
 uvicorn web_app:app --reload
 ```
 
-Then open <http://localhost:8000>, connect Twitch, and enter the streamer you want to monitor. The dashboard can start or stop monitoring, change spike thresholds, and enable clip requests without editing Python files.
+Then open <http://localhost:8000>, connect Twitch, and use either section:
 
-For a hosted deployment, set `WEB_REDIRECT_URI` to the exact public callback URL, set the matching redirect URL in the Twitch Developer Console, and add `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET`, and `OWNER_TWITCH_LOGIN` as private service variables. Keep the SQLite database on persistent storage if the host supports it.
+- VOD Studio: upload a short video, choose a suggested moment, render a vertical clip, and download it.
+- Twitch monitor: start or stop chat monitoring, change spike thresholds, and optionally request Twitch clips.
+
+The upload limit defaults to 500 MB so it remains practical on free hosting. Longer videos should be trimmed locally first during this prototype stage.
+
+For a hosted deployment, set `WEB_REDIRECT_URI` to the exact public callback URL, set the matching redirect URL in the Twitch Developer Console, and add `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET`, and `OWNER_TWITCH_LOGIN` as private service variables. Set `DATABASE_PATH` and `MEDIA_ROOT` to a persistent volume if the host supports one; otherwise uploaded videos and tokens can disappear when the service is redeployed.
 
 ## Setup
 
-1. Install Python 3.10 or newer.
+1. Install Python 3.10 or newer and FFmpeg.
 2. Create a Twitch application at <https://dev.twitch.tv/console/apps>.
 3. Set the application's OAuth redirect URL to exactly `http://localhost:3000`.
 4. Copy `.env.example` to `.env`.
@@ -60,6 +70,16 @@ For a hosted deployment, set `WEB_REDIRECT_URI` to the exact public callback URL
    ```
 
 The account being authorized must be allowed to create clips for the channel. Twitch creates clips asynchronously, so a successful API request means the clip was requested; it does not guarantee that the final clip has finished processing.
+
+## Free-first VOD workflow
+
+1. Connect the authorized Twitch account.
+2. Upload an MP4, MOV, WebM, MKV, AVI, or M4V file under the current size limit.
+3. Select `Suggest moments` to receive free fallback starting points.
+4. Choose a moment and render it as vertical or landscape.
+5. Add an optional hook/caption overlay and download the finished MP4.
+
+The next planned layer is replaceable highlight scoring and transcription. Keep that layer separate from FFmpeg so the project can use a local model first and add a paid provider only if the results justify it.
 
 ## Configuration
 
