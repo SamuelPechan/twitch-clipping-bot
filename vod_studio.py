@@ -100,11 +100,13 @@ def candidate_windows(
     *,
     clip_length: float = 30,
     count: int = 3,
-) -> list[dict[str, float | str]]:
-    """Suggest evenly distributed windows until an AI scorer is added.
+    activity_points: list[dict[str, Any]] | None = None,
+) -> list[dict[str, float | int | str]]:
+    """Suggest windows around recorded activity, with a free fallback.
 
-    These are intentionally described as starting points in the UI, not as
-    claims that the moments are genuinely highlights.
+    Chat spikes are the first real signal used by the studio. They are not a
+    complete highlight detector, so videos without matching activity still
+    receive evenly distributed starting points.
     """
 
     duration = max(0.0, float(duration_seconds))
@@ -114,8 +116,48 @@ def candidate_windows(
     if duration <= length:
         return [{"start_seconds": 0.0, "duration_seconds": round(length, 3), "label": "Full video"}]
 
-    anchors = [0.25, 0.5, 0.75][: max(1, min(count, 3))]
+    scored: list[dict[str, float | int | str]] = []
     latest_start = duration - length
+    for point in activity_points or []:
+        try:
+            center = float(point.get("relative_seconds", -1))
+            recent_messages = int(point.get("recent_messages", 0))
+            baseline_rate = float(point.get("baseline_messages_per_second", 0))
+        except (TypeError, ValueError):
+            continue
+        if center < 0 or center > duration or recent_messages <= 0:
+            continue
+
+        # A spike is detected after its recent chat window has elapsed. Put
+        # the clip mostly before the spike so the viewer sees the setup and
+        # the reaction, rather than starting at the reaction's end.
+        start = min(latest_start, max(0.0, center - length * 0.65))
+        scored.append(
+            {
+                "start_seconds": round(start, 3),
+                "duration_seconds": round(length, 3),
+                "label": f"Chat spike · {recent_messages} messages",
+                "recent_messages": recent_messages,
+                "baseline_messages_per_second": round(baseline_rate, 3),
+                "score": round(recent_messages / max(0.1, baseline_rate + 1), 3),
+            }
+        )
+
+    if scored:
+        # Keep the strongest non-overlapping moments. Multiple notifications
+        # can describe the same busy section of a stream.
+        scored.sort(key=lambda item: float(item["score"]), reverse=True)
+        selected: list[dict[str, float | int | str]] = []
+        separation = max(5.0, length * 0.5)
+        for candidate in scored:
+            start = float(candidate["start_seconds"])
+            if all(abs(start - float(existing["start_seconds"])) >= separation for existing in selected):
+                selected.append(candidate)
+            if len(selected) >= max(1, min(count, 3)):
+                break
+        return sorted(selected, key=lambda item: float(item["start_seconds"]))
+
+    anchors = [0.25, 0.5, 0.75][: max(1, min(count, 3))]
     return [
         {
             "start_seconds": round(min(latest_start, max(0.0, duration * anchor - length / 2)), 3),
@@ -275,7 +317,7 @@ def render_clip(
         escaped_caption_file = str(caption_file).replace("\\", "/").replace(":", "\\:")
         video_filter += (
             f",drawtext=fontfile='{_font_file()}':textfile='{escaped_caption_file}'"
-            ":fontcolor=white:fontsize=38:line_spacing=8:"
+            ":fontcolor=white:fontsize=38:line_spacing=8:" 
             "x=(w-text_w)/2:y=h-text_h-70:box=1:boxcolor=black@0.65:boxborderw=18"
         )
 

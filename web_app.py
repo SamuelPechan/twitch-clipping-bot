@@ -13,6 +13,7 @@ import sqlite3
 import time
 import uuid
 from collections import deque
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -144,6 +145,17 @@ class MediaStore:
                 size_bytes INTEGER NOT NULL,
                 created_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS chat_spikes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                streamer TEXT NOT NULL,
+                stream_started_at REAL,
+                observed_at REAL NOT NULL,
+                relative_seconds REAL,
+                recent_messages INTEGER NOT NULL,
+                baseline_messages_per_second REAL NOT NULL,
+                message TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
             """
         )
         self.connection.commit()
@@ -234,6 +246,47 @@ class MediaStore:
         self.connection.commit()
         return vod
 
+    def add_chat_spike(
+        self,
+        *,
+        streamer: str,
+        stream_started_at: float | None,
+        observed_at: float,
+        recent_messages: int,
+        baseline_messages_per_second: float,
+        message: str,
+    ) -> None:
+        relative_seconds = (
+            observed_at - stream_started_at
+            if stream_started_at is not None
+            else None
+        )
+        self.connection.execute(
+            "INSERT INTO chat_spikes (streamer, stream_started_at, observed_at, "
+            "relative_seconds, recent_messages, baseline_messages_per_second, message, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                streamer,
+                stream_started_at,
+                observed_at,
+                relative_seconds,
+                recent_messages,
+                baseline_messages_per_second,
+                message,
+                int(time.time()),
+            ),
+        )
+        self.connection.commit()
+
+    def list_chat_spikes(self, *, limit: int = 200) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            "SELECT streamer, stream_started_at, observed_at, relative_seconds, "
+            "recent_messages, baseline_messages_per_second, message "
+            "FROM chat_spikes ORDER BY observed_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
 
 class MonitorRequest(BaseModel):
     streamer: str = Field(min_length=1, max_length=100)
@@ -265,6 +318,7 @@ monitor_state: dict[str, Any] = {
     "running": False,
     "target": None,
     "live": None,
+    "stream_started_at": None,
     "started_at": None,
     "last_error": None,
 }
@@ -314,7 +368,35 @@ async def _require_credentials(request: Request) -> dict[str, Any]:
 
 async def _record_event(event: dict[str, Any]) -> None:
     event = {"time": time.strftime("%H:%M:%S"), **event}
+    if event.get("type") == "spike":
+        observed_at = time.time()
+        stream_started_at = monitor_state.get("stream_started_at")
+        if isinstance(stream_started_at, (int, float)):
+            event["relative_seconds"] = round(observed_at - stream_started_at, 3)
+        media_store.add_chat_spike(
+            streamer=str(monitor_state.get("target") or ""),
+            stream_started_at=(
+                float(stream_started_at)
+                if isinstance(stream_started_at, (int, float))
+                else None
+            ),
+            observed_at=observed_at,
+            recent_messages=int(event.get("recent_messages", 0)),
+            baseline_messages_per_second=float(
+                event.get("baseline_messages_per_second", 0)
+            ),
+            message=str(event.get("message") or ""),
+        )
     activity_log.appendleft(event)
+
+
+def _parse_twitch_timestamp(value: Any) -> float | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
 
 
 def _task_finished(task: asyncio.Task[Any]) -> None:
@@ -461,11 +543,45 @@ async def scan_vod(request: Request, vod_id: str) -> dict[str, Any]:
     vod = media_store.get_vod(vod_id)
     if not vod or not Path(vod["path"]).exists():
         raise HTTPException(status_code=404, detail="VOD not found.")
+    spike_sessions: dict[tuple[str, float], list[dict[str, Any]]] = {}
+    for spike in media_store.list_chat_spikes():
+        if spike.get("relative_seconds") is None or spike.get("stream_started_at") is None:
+            continue
+        relative_seconds = float(spike["relative_seconds"])
+        stream_started_at = float(spike["stream_started_at"])
+        if 0 <= relative_seconds <= float(vod["duration_seconds"]):
+            session_key = (str(spike.get("streamer") or ""), stream_started_at)
+            spike_sessions.setdefault(session_key, []).append(spike)
+
+    # A private dashboard may monitor different channels over time. Use the
+    # newest session with timestamps that fit this VOD instead of mixing old
+    # spikes from unrelated streams into the suggestions.
+    chat_spikes: list[dict[str, Any]] = []
+    if spike_sessions:
+        latest_session = max(spike_sessions, key=lambda key: key[1])
+        chat_spikes = spike_sessions[latest_session]
+    candidates = candidate_windows(
+        vod["duration_seconds"],
+        activity_points=chat_spikes,
+    )
+    if any(str(candidate.get("label", "")).startswith("Chat spike") for candidate in candidates):
+        mode = "chat-aware"
+        message = (
+            f"Found {len(chat_spikes)} recorded chat spike(s). These candidates include "
+            "context around the busiest moments in the monitored stream."
+        )
+    else:
+        mode = "free-fallback"
+        message = (
+            "No matching chat spikes were recorded for this video, so these are "
+            "evenly distributed starting points. Start monitoring before your next "
+            "stream to make future suggestions chat-aware."
+        )
     return {
         "vod_id": vod_id,
-        "mode": "free-fallback",
-        "message": "These are starting points until we add a local highlight model.",
-        "candidates": candidate_windows(vod["duration_seconds"]),
+        "mode": mode,
+        "message": message,
+        "candidates": candidates,
     }
 
 
@@ -594,6 +710,9 @@ async def start_monitor(request: Request, settings: MonitorRequest) -> dict[str,
             "running": True,
             "target": broadcaster["display_name"],
             "live": bool(stream),
+            "stream_started_at": _parse_twitch_timestamp(
+                stream.get("started_at") if stream else None
+            ),
             "started_at": int(time.time()),
             "last_error": None,
         }
@@ -614,7 +733,9 @@ async def stop_monitor(request: Request) -> dict[str, Any]:
         except asyncio.CancelledError:
             pass
     monitor_task = None
-    monitor_state.update({"running": False, "target": None, "live": None})
+    monitor_state.update(
+        {"running": False, "target": None, "live": None, "stream_started_at": None}
+    )
     await _record_event({"type": "system", "message": "Monitoring stopped."})
     return {"ok": True}
 
@@ -627,7 +748,9 @@ async def logout(request: Request) -> dict[str, bool]:
     monitor_task = None
     token_store.clear()
     request.session.clear()
-    monitor_state.update({"running": False, "target": None, "live": None})
+    monitor_state.update(
+        {"running": False, "target": None, "live": None, "stream_started_at": None}
+    )
     return {"ok": True}
 
 
@@ -664,8 +787,9 @@ DASHBOARD_HTML = r"""<!doctype html>
   <header><div><div class="eyebrow">Private creator studio</div><h1>Stream Content Studio</h1><p>Turn your stream footage into social-ready clips.</p></div><div id="account"></div></header>
   <div id="connect" class="panel notice"><h2>Connect your Twitch account</h2><p>Sign in as <strong>roboticsam</strong> to unlock your private dashboard. Your Twitch credentials never enter this page.</p><a class="button" href="/auth/login">Connect with Twitch</a></div>
   <section id="dashboard" class="hidden"><div class="grid">
-    <div class="panel"><div class="status"><span id="dot" class="dot"></span><span id="statusText">Not monitoring</span></div><h2 style="margin-top:22px">Monitor settings</h2>
-      <label for="streamer">Streamer to monitor</label><input id="streamer" value="xqc" placeholder="Enter a Twitch channel name">
+    <div class="panel"><div class="status"><span id="dot" class="dot"></span><span id="statusText">Not monitoring</span></div><h2 style="margin-top:22px">Live chat signals</h2>
+      <p class="small">Record busy chat moments while a stream is live. Those timestamps can guide suggestions when you upload the matching VOD afterward.</p>
+      <label for="streamer">Streamer to monitor</label><input id="streamer" value="roboticsam" placeholder="Enter a Twitch channel name">
       <div class="two"><div><label for="window">Spike window (seconds)</label><input id="window" type="number" value="30" min="5" max="300"></div><div><label for="minimum">Minimum messages</label><input id="minimum" type="number" value="10" min="1" max="1000"></div></div>
       <div class="two"><div><label for="multiplier">Spike multiplier</label><input id="multiplier" type="number" value="2.5" min="1" max="20" step=".1"></div><div><label for="cooldown">Clip cooldown (seconds)</label><input id="cooldown" type="number" value="120" min="0" max="3600"></div></div>
       <div class="two"><div><label for="duration">Clip duration (seconds)</label><input id="duration" type="number" value="30" min="5" max="60"></div><div><label for="baseline">Baseline window (seconds)</label><input id="baseline" type="number" value="300" min="30" max="3600"></div></div>
@@ -673,7 +797,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="actions"><button id="start">Start monitoring</button><button id="stop" class="danger" disabled>Stop</button><button id="logout" class="secondary">Disconnect</button></div>
     </div>
     <div class="panel"><h2>Current activity</h2><p id="targetInfo">No channel selected.</p><ul id="activity"><li>No activity yet.</li></ul></div>
-    <div class="panel wide"><h2>Free VOD Studio</h2><p>Upload a short VOD, choose a starting point, and render a vertical clip locally with FFmpeg. This first version does not call a paid AI service.</p>
+    <div class="panel wide"><h2>Free VOD Studio</h2><p>Upload a VOD, use recorded chat spikes when available, and render a social-ready clip locally with FFmpeg. Videos without chat data still receive basic fallback starting points.</p>
       <form id="uploadForm"><div class="file-row"><div style="flex:1"><label for="vodFile">Video file</label><input id="vodFile" type="file" accept="video/mp4,video/quicktime,video/webm,video/x-matroska,video/x-msvideo"></div><button type="submit">Upload VOD</button></div></form>
       <p id="uploadStatus" class="small"></p><div id="vodLibrary"><p class="muted">No videos uploaded yet.</p></div>
       <div id="editor" class="render-form hidden"><h3>Render a clip</h3><div class="two"><div><label for="clipStart">Start time (seconds)</label><input id="clipStart" type="number" min="0" step="0.1" value="0"></div><div><label for="clipLength">Length (5–60 seconds)</label><input id="clipLength" type="number" min="5" max="60" value="30"></div></div><div class="two"><div><label for="orientation">Format</label><select id="orientation" style="width:100%;padding:11px 12px;border-radius:8px;border:1px solid var(--line);background:#0d1117;color:var(--text)"><option value="vertical">Vertical 9:16</option><option value="landscape">Landscape 16:9</option></select></div><div><label for="caption">Caption overlay (optional)</label><input id="caption" maxlength="180" placeholder="Add a hook or caption"></div></div><div class="actions"><button id="renderClip" type="button">Render clip</button><button id="cancelEditor" type="button" class="secondary">Cancel</button></div><p id="renderStatus" class="small"></p></div>

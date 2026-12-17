@@ -12,7 +12,7 @@ A free-first Python prototype for turning streamer footage into social-ready cli
 - Optional Twitch clip requests for channels where the authorized account has permission
 - Private browser dashboard for one authorized Twitch account
 - VOD upload catalog stored in SQLite
-- Free fallback moment suggestions
+- Chat-aware moment suggestions using recorded live chat spikes, with a free fallback
 - Vertical 9:16 or landscape 16:9 FFmpeg rendering
 - Optional caption/hook overlay
 - Downloadable rendered clips
@@ -31,8 +31,15 @@ uvicorn web_app:app --reload
 
 Then open <http://localhost:8000>, connect Twitch, and use either section:
 
-- VOD Studio: upload a short video, choose a suggested moment, render a vertical clip, and download it.
+- VOD Studio: upload a video, choose a suggested moment, render a vertical clip, and download it.
 - Twitch monitor: start or stop chat monitoring, change spike thresholds, and optionally request Twitch clips.
+
+For chat-aware suggestions, start monitoring the same live stream before or near
+the beginning of the broadcast. The app stores timestamped chat spikes, then
+uses them to place VOD candidates around the busiest chat moments when the
+matching recording is uploaded. Videos without matching chat data receive
+evenly distributed starting points until additional local media signals are
+added.
 
 The upload limit defaults to 500 MB so it remains practical on free hosting. Longer videos should be trimmed locally first during this prototype stage.
 
@@ -75,7 +82,8 @@ The account being authorized must be allowed to create clips for the channel. Tw
 
 1. Connect the authorized Twitch account.
 2. Upload an MP4, MOV, WebM, MKV, AVI, or M4V file under the current size limit.
-3. Select `Suggest moments` to receive free fallback starting points.
+3. Select `Suggest moments` to receive chat-aware candidates when recorded chat
+   spikes match the VOD; otherwise the app provides free fallback starting points.
 4. Choose a moment and render it as vertical or landscape.
 5. Add an optional hook/caption overlay and download the finished MP4.
 
