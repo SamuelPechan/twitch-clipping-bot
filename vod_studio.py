@@ -132,6 +132,76 @@ def _font_file() -> str | None:
     return None
 
 
+def _render_command(
+    source: Path,
+    output: Path,
+    *,
+    start: float,
+    duration: float,
+    video_filter: str,
+    include_audio: bool,
+) -> list[str]:
+    """Build a timestamp-tolerant FFmpeg render command."""
+
+    command = [
+        "ffmpeg",
+        "-y",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-fflags",
+        "+genpts",
+        "-i",
+        str(source),
+        # Seeking after the input is slower than input seeking, but it is
+        # much more reliable for VFR recordings and files with unusual
+        # presentation timestamps.
+        "-ss",
+        str(start),
+        "-t",
+        str(duration),
+        "-map",
+        "0:v:0",
+        "-vf",
+        video_filter,
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-fps_mode",
+        "cfr",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "27",
+    ]
+    if include_audio:
+        command.extend(
+            [
+                "-map",
+                "0:a:0?",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-af",
+                "aresample=async=1:first_pts=0",
+            ]
+        )
+    else:
+        command.append("-an")
+    command.extend(
+        [
+            "-avoid_negative_ts",
+            "make_zero",
+            "-movflags",
+            "+faststart",
+            str(output),
+        ]
+    )
+    return command
+
+
 def render_clip(
     source: Path,
     output: Path,
@@ -170,49 +240,36 @@ def render_clip(
             "x=(w-text_w)/2:y=h-text_h-70:box=1:boxcolor=black@0.65:boxborderw=18"
         )
 
-    command = [
-        "ffmpeg",
-        "-y",
-        "-fflags",
-        "+genpts",
-        "-i",
-        str(source),
-        # Seeking after the input is slower than input seeking, but it is
-        # much more reliable for VFR recordings and files with unusual
-        # presentation timestamps.
-        "-ss",
-        str(start),
-        "-t",
-        str(duration),
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a:0?",
-        "-vf",
-        video_filter,
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "27",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "128k",
-        "-af",
-        "aresample=async=1:first_pts=0",
-        "-shortest",
-        "-avoid_negative_ts",
-        "make_zero",
-        "-movflags",
-        "+faststart",
-        str(output),
-    ]
+    command = _render_command(
+        source,
+        output,
+        start=start,
+        duration=duration,
+        video_filter=video_filter,
+        include_audio=True,
+    )
     try:
         _run(command)
+    except VideoProcessingError as audio_error:
+        # Some screen-recording MP4s contain audio timestamps that end before
+        # the first video frame. A silent fallback still produces a usable
+        # social clip instead of returning a zero-frame FFmpeg log.
+        output.unlink(missing_ok=True)
+        try:
+            _run(
+                _render_command(
+                    source,
+                    output,
+                    start=start,
+                    duration=duration,
+                    video_filter=video_filter,
+                    include_audio=False,
+                )
+            )
+        except VideoProcessingError as video_error:
+            raise VideoProcessingError(
+                f"FFmpeg could not render this video: {video_error}"
+            ) from audio_error
     finally:
         if caption_file:
             caption_file.unlink(missing_ok=True)
