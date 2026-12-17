@@ -40,8 +40,26 @@ def _run(command: list[str]) -> subprocess.CompletedProcess[str]:
             "FFmpeg is not installed. Install FFmpeg before processing videos."
         ) from exc
     except subprocess.CalledProcessError as exc:
-        detail = (exc.stderr or exc.stdout or "FFmpeg failed.").strip()
-        raise VideoProcessingError(detail[-1200:]) from exc
+        output = (exc.stderr or exc.stdout or "").strip()
+        lines = [line.strip() for line in output.splitlines() if line.strip()]
+        error_lines = [
+            line
+            for line in lines
+            if any(
+                marker in line.lower()
+                for marker in (
+                    "error",
+                    "failed",
+                    "invalid",
+                    "could not",
+                    "unable",
+                    "not found",
+                    "no such",
+                )
+            )
+        ]
+        detail = error_lines[-1] if error_lines else (lines[-1] if lines else "FFmpeg failed.")
+        raise VideoProcessingError(detail[:1200]) from exc
 
 
 def probe_media(path: Path) -> dict[str, Any]:
@@ -148,23 +166,34 @@ def render_clip(
         escaped_caption_file = str(caption_file).replace("\\", "/").replace(":", "\\:")
         video_filter += (
             f",drawtext=fontfile='{_font_file()}':textfile='{escaped_caption_file}'"
-            ":fontcolor=white:fontsize=38:line_spacing=8:" 
+            ":fontcolor=white:fontsize=38:line_spacing=8:"
             "x=(w-text_w)/2:y=h-text_h-70:box=1:boxcolor=black@0.65:boxborderw=18"
         )
 
     command = [
         "ffmpeg",
         "-y",
-        "-ss",
-        str(start),
+        "-fflags",
+        "+genpts",
         "-i",
         str(source),
+        # Seeking after the input is slower than input seeking, but it is
+        # much more reliable for VFR recordings and files with unusual
+        # presentation timestamps.
+        "-ss",
+        str(start),
         "-t",
         str(duration),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
         "-vf",
         video_filter,
         "-c:v",
         "libx264",
+        "-pix_fmt",
+        "yuv420p",
         "-preset",
         "veryfast",
         "-crf",
@@ -173,6 +202,11 @@ def render_clip(
         "aac",
         "-b:a",
         "128k",
+        "-af",
+        "aresample=async=1:first_pts=0",
+        "-shortest",
+        "-avoid_negative_ts",
+        "make_zero",
         "-movflags",
         "+faststart",
         str(output),
@@ -185,11 +219,19 @@ def render_clip(
 
     if not output.exists() or output.stat().st_size == 0:
         raise VideoProcessingError("FFmpeg did not produce a usable clip.")
+    try:
+        output_metadata = probe_media(output)
+    except VideoProcessingError as exc:
+        raise VideoProcessingError(
+            f"FFmpeg created an unreadable clip: {exc}"
+        ) from exc
+    if output_metadata["duration_seconds"] <= 0:
+        raise VideoProcessingError("FFmpeg created a clip with no video duration.")
     return {
         "size_bytes": output.stat().st_size,
         "orientation": orientation,
         "start_seconds": round(start, 3),
-        "duration_seconds": round(duration, 3),
+        "duration_seconds": output_metadata["duration_seconds"],
     }
 
 
