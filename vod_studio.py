@@ -58,7 +58,11 @@ def _run(command: list[str]) -> subprocess.CompletedProcess[str]:
                 )
             )
         ]
-        detail = error_lines[-1] if error_lines else (lines[-1] if lines else "FFmpeg failed.")
+        detail = error_lines[-1] if error_lines else (
+            lines[-1]
+            if lines
+            else f"FFmpeg exited with code {exc.returncode} without diagnostics."
+        )
         raise VideoProcessingError(detail[:1200]) from exc
 
 
@@ -202,6 +206,41 @@ def _render_command(
     return command
 
 
+def _copy_command(
+    source: Path,
+    output: Path,
+    *,
+    start: float,
+    duration: float,
+) -> list[str]:
+    """Build a no-transcode fallback for unusual source containers."""
+
+    return [
+        "ffmpeg",
+        "-y",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-i",
+        str(source),
+        "-ss",
+        str(start),
+        "-t",
+        str(duration),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-c",
+        "copy",
+        "-avoid_negative_ts",
+        "make_zero",
+        "-movflags",
+        "+faststart",
+        str(output),
+    ]
+
+
 def render_clip(
     source: Path,
     output: Path,
@@ -267,9 +306,15 @@ def render_clip(
                 )
             )
         except VideoProcessingError as video_error:
-            raise VideoProcessingError(
-                f"FFmpeg could not render this video: {video_error}"
-            ) from audio_error
+            output.unlink(missing_ok=True)
+            try:
+                _run(_copy_command(source, output, start=start, duration=duration))
+            except VideoProcessingError as copy_error:
+                raise VideoProcessingError(
+                    "FFmpeg could not render this video. "
+                    f"Video-only attempt: {video_error} "
+                    f"Direct-copy attempt: {copy_error}"
+                ) from audio_error
     finally:
         if caption_file:
             caption_file.unlink(missing_ok=True)
