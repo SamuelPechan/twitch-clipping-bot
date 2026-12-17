@@ -1,6 +1,10 @@
 import unittest
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
 
-from vod_studio import candidate_windows
+from vod_studio import candidate_windows, probe_media, render_clip
 
 
 class VODStudioTests(unittest.TestCase):
@@ -17,6 +21,50 @@ class VODStudioTests(unittest.TestCase):
             self.assertGreaterEqual(candidate["start_seconds"], 0.0)
             self.assertEqual(candidate["duration_seconds"], 30.0)
             self.assertLessEqual(candidate["start_seconds"] + candidate["duration_seconds"], 600.0)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg is required for render integration test")
+    def test_render_normalizes_vertical_video_with_audio(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "source.mp4"
+            output = root / "rendered.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=size=360x640:rate=30000/1001",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=1000:sample_rate=48000",
+                    "-t",
+                    "2",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    str(source),
+                ],
+                check=True,
+                capture_output=True,
+            )
+
+            result = render_clip(
+                source,
+                output,
+                start_seconds=0,
+                duration_seconds=2,
+                orientation="vertical",
+            )
+
+            self.assertGreater(result["size_bytes"], 0)
+            self.assertGreater(result["duration_seconds"], 0)
+            self.assertGreater(probe_media(output)["duration_seconds"], 0)
 
 
 if __name__ == "__main__":
