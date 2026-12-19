@@ -4,7 +4,80 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from vod_studio import candidate_windows, probe_media, render_clip
+import os
+from unittest import mock
+
+import vod_studio
+from vod_studio import (
+    VideoProcessingError,
+    _copy_command,
+    _filter_path,
+    _font_file,
+    _render_command,
+    _split_seek,
+    candidate_windows,
+    probe_media,
+    render_clip,
+)
+
+
+class SeekTests(unittest.TestCase):
+    def test_split_seek_keeps_short_lead_in(self) -> None:
+        self.assertEqual(_split_seek(10800.0), (10790.0, 10.0))
+
+    def test_split_seek_near_start_never_goes_negative(self) -> None:
+        self.assertEqual(_split_seek(4.0), (0.0, 4.0))
+        self.assertEqual(_split_seek(0.0), (0.0, 0.0))
+
+    def test_render_command_seeks_before_and_after_input(self) -> None:
+        command = _render_command(
+            Path("in.mp4"),
+            Path("out.mp4"),
+            start=3600.0,
+            duration=30.0,
+            video_filter="null",
+            include_audio=True,
+        )
+        input_index = command.index("-i")
+        seek_indexes = [i for i, arg in enumerate(command) if arg == "-ss"]
+        self.assertEqual(len(seek_indexes), 2)
+        self.assertLess(seek_indexes[0], input_index)
+        self.assertGreater(seek_indexes[1], input_index)
+        self.assertEqual(command[seek_indexes[0] + 1], "3590.0")
+        self.assertEqual(command[seek_indexes[1] + 1], "10.0")
+
+    def test_copy_command_uses_fast_input_seek(self) -> None:
+        command = _copy_command(Path("in.mp4"), Path("out.mp4"), start=3600.0, duration=30.0)
+        self.assertLess(command.index("-ss"), command.index("-i"))
+        self.assertEqual(command.count("-ss"), 1)
+
+
+class CaptionFontTests(unittest.TestCase):
+    def test_filter_path_escapes_windows_drive_and_backslashes(self) -> None:
+        self.assertEqual(
+            _filter_path("C:\\Windows\\Fonts\\arialbd.ttf"),
+            "C\\:/Windows/Fonts/arialbd.ttf",
+        )
+
+    def test_font_override_is_preferred(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            font = Path(temp_dir) / "custom.ttf"
+            font.write_bytes(b"not really a font")
+            with mock.patch.dict(os.environ, {"CAPTION_FONT_FILE": str(font)}):
+                self.assertEqual(_font_file(), str(font))
+
+    def test_missing_font_raises_instead_of_dropping_caption(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir, mock.patch.object(
+            vod_studio, "_font_file", return_value=None
+        ):
+            with self.assertRaises(VideoProcessingError):
+                render_clip(
+                    Path(temp_dir) / "missing.mp4",
+                    Path(temp_dir) / "out.mp4",
+                    start_seconds=0,
+                    duration_seconds=5,
+                    caption="hello",
+                )
 
 
 class VODStudioTests(unittest.TestCase):

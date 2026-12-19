@@ -8,6 +8,7 @@ replaceable function that can later use a local model or an API.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -168,14 +169,56 @@ def candidate_windows(
     ]
 
 
+FONT_CANDIDATES = (
+    # Linux (Debian/Ubuntu, including the Docker image)
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+    # Windows
+    "C:/Windows/Fonts/arialbd.ttf",
+    "C:/Windows/Fonts/segoeuib.ttf",
+    # macOS
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/Library/Fonts/Arial Bold.ttf",
+)
+
+
 def _font_file() -> str | None:
-    for candidate in (
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
-    ):
-        if Path(candidate).exists():
+    """Return a bold font for caption overlays; CAPTION_FONT_FILE overrides."""
+
+    override = os.getenv("CAPTION_FONT_FILE")
+    candidates = (override, *FONT_CANDIDATES) if override else FONT_CANDIDATES
+    for candidate in candidates:
+        if Path(candidate).is_file():
             return candidate
     return None
+
+
+def _filter_path(path: str | Path) -> str:
+    """Escape a file path for use inside an FFmpeg filter argument.
+
+    FFmpeg treats ``:`` as an option separator, so Windows drive letters such
+    as ``C:/`` must be escaped, and backslashes are converted to forward slashes.
+    """
+
+    return str(path).replace("\\", "/").replace(":", "\\:")
+
+
+# How far before the requested start the fast input seek lands. FFmpeg then
+# decodes only this short lead-in and trims precisely with an output seek.
+SEEK_LEAD_IN_SECONDS = 10.0
+
+
+def _split_seek(start: float) -> tuple[float, float]:
+    """Split a start time into a fast input seek and a short accurate output seek.
+
+    Seeking only after ``-i`` decodes the whole file up to the start point, so a
+    clip three hours into a VOD would decode three hours of video. Seeking only
+    before ``-i`` is fast but can be imprecise on VFR recordings and files with
+    unusual timestamps. Doing both keeps renders fast and accurate.
+    """
+
+    input_seek = max(0.0, start - SEEK_LEAD_IN_SECONDS)
+    return round(input_seek, 3), round(start - input_seek, 3)
 
 
 def _render_command(
@@ -189,6 +232,7 @@ def _render_command(
 ) -> list[str]:
     """Build a timestamp-tolerant FFmpeg render command."""
 
+    input_seek, output_seek = _split_seek(start)
     command = [
         "ffmpeg",
         "-y",
@@ -197,13 +241,12 @@ def _render_command(
         "error",
         "-fflags",
         "+genpts",
+        "-ss",
+        str(input_seek),
         "-i",
         str(source),
-        # Seeking after the input is slower than input seeking, but it is
-        # much more reliable for VFR recordings and files with unusual
-        # presentation timestamps.
         "-ss",
-        str(start),
+        str(output_seek),
         "-t",
         str(duration),
         "-map",
@@ -255,7 +298,11 @@ def _copy_command(
     start: float,
     duration: float,
 ) -> list[str]:
-    """Build a no-transcode fallback for unusual source containers."""
+    """Build a no-transcode fallback for unusual source containers.
+
+    Stream copy can only cut on keyframes anyway, so a single fast input seek
+    is used; the clip may start up to one keyframe interval early.
+    """
 
     return [
         "ffmpeg",
@@ -263,10 +310,10 @@ def _copy_command(
         "-nostdin",
         "-loglevel",
         "error",
-        "-i",
-        str(source),
         "-ss",
         str(start),
+        "-i",
+        str(source),
         "-t",
         str(duration),
         "-map",
@@ -311,12 +358,20 @@ def render_clip(
         video_filter = "scale=1280:-2:force_original_aspect_ratio=decrease"
 
     caption_file: Path | None = None
-    if caption.strip() and _font_file():
+    if caption.strip():
+        font_file = _font_file()
+        if not font_file:
+            # Previously the caption was silently dropped, which looked like a
+            # successful render. Tell the user how to fix it instead.
+            raise VideoProcessingError(
+                "No caption font was found. Set CAPTION_FONT_FILE to a .ttf font "
+                "file, or render without a caption."
+            )
         caption_file = output.with_suffix(".caption.txt")
         caption_file.write_text(caption.strip(), encoding="utf-8")
-        escaped_caption_file = str(caption_file).replace("\\", "/").replace(":", "\\:")
         video_filter += (
-            f",drawtext=fontfile='{_font_file()}':textfile='{escaped_caption_file}'"
+            f",drawtext=fontfile='{_filter_path(font_file)}'"
+            f":textfile='{_filter_path(caption_file)}'"
             ":fontcolor=white:fontsize=38:line_spacing=8:" 
             "x=(w-text_w)/2:y=h-text_h-70:box=1:boxcolor=black@0.65:boxborderw=18"
         )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import html
 import json
 import logging
 import os
@@ -47,7 +48,7 @@ logger = logging.getLogger(__name__)
 
 CLIENT_ID = os.getenv("TWITCH_CLIENT_ID", "")
 CLIENT_SECRET = os.getenv("TWITCH_CLIENT_SECRET", "")
-OWNER_TWITCH_LOGIN = os.getenv("OWNER_TWITCH_LOGIN", "roboticsam").lower()
+OWNER_TWITCH_LOGIN = os.getenv("OWNER_TWITCH_LOGIN", "").strip().lower()
 WEB_REDIRECT_URI = os.getenv(
     "WEB_REDIRECT_URI", "http://localhost:8000/auth/callback"
 )
@@ -58,7 +59,23 @@ MEDIA_ROOT = Path(os.getenv("MEDIA_ROOT", "data/media"))
 UPLOAD_ROOT = MEDIA_ROOT / "uploads"
 RENDER_ROOT = MEDIA_ROOT / "renders"
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(500 * 1024 * 1024)))
-APP_SECRET = os.getenv("APP_SECRET_KEY") or CLIENT_SECRET or "development-only-secret"
+APP_SECRET = os.getenv("APP_SECRET_KEY", "")
+
+# Fail fast instead of silently falling back to a guessable or shared secret.
+# APP_SECRET_KEY signs sessions and encrypts the stored Twitch tokens, so it
+# must be its own long random value.
+_config_problems = []
+if len(APP_SECRET) < 32:
+    _config_problems.append(
+        "APP_SECRET_KEY must be set to a random value of at least 32 characters. "
+        'Generate one with: python -c "import secrets; print(secrets.token_urlsafe(48))"'
+    )
+if not OWNER_TWITCH_LOGIN:
+    _config_problems.append(
+        "OWNER_TWITCH_LOGIN must be set to the Twitch login allowed to use this dashboard."
+    )
+if _config_problems:
+    raise RuntimeError("Dashboard configuration error:\n- " + "\n- ".join(_config_problems))
 
 
 def _fernet_from_secret(secret: str) -> Fernet:
@@ -414,7 +431,7 @@ def _task_finished(task: asyncio.Task[Any]) -> None:
 
 @app.get("/", response_class=HTMLResponse)
 async def homepage() -> str:
-    return DASHBOARD_HTML
+    return DASHBOARD_HTML.replace("__OWNER_LOGIN__", html.escape(OWNER_TWITCH_LOGIN))
 
 
 @app.get("/auth/login")
@@ -422,7 +439,9 @@ async def auth_login(request: Request) -> Response:
     try:
         oauth = _oauth_client()
     except TokenError as exc:
-        return HTMLResponse(f"<h1>Configuration needed</h1><p>{exc}</p>", status_code=500)
+        return HTMLResponse(
+            f"<h1>Configuration needed</h1><p>{html.escape(str(exc))}</p>", status_code=500
+        )
 
     state = secrets.token_urlsafe(24)
     oauth_states.add(state)
@@ -441,7 +460,8 @@ async def auth_callback(request: Request) -> Response:
 
     if params.get("error"):
         return HTMLResponse(
-            f"<h1>Twitch authorization was not completed</h1><p>{params.get('error_description', params.get('error'))}</p>",
+            "<h1>Twitch authorization was not completed</h1>"
+            f"<p>{html.escape(params.get('error_description') or params.get('error') or '')}</p>",
             status_code=400,
         )
 
@@ -454,11 +474,14 @@ async def auth_callback(request: Request) -> Response:
         api = TwitchAPI(CLIENT_ID, token_data["access_token"])
         user = await asyncio.to_thread(api.get_authenticated_user)
     except (TokenError, TwitchAPIError, OSError) as exc:
-        return HTMLResponse(f"<h1>Twitch connection failed</h1><p>{exc}</p>", status_code=502)
+        return HTMLResponse(
+            f"<h1>Twitch connection failed</h1><p>{html.escape(str(exc))}</p>", status_code=502
+        )
 
     if user["login"].lower() != OWNER_TWITCH_LOGIN:
         return HTMLResponse(
-            f"<h1>Private dashboard</h1><p>This dashboard is reserved for @{OWNER_TWITCH_LOGIN}.</p>",
+            "<h1>Private dashboard</h1>"
+            f"<p>This dashboard is reserved for @{html.escape(OWNER_TWITCH_LOGIN)}.</p>",
             status_code=403,
         )
 
@@ -785,11 +808,11 @@ DASHBOARD_HTML = r"""<!doctype html>
 </head>
 <body><main>
   <header><div><div class="eyebrow">Private creator studio</div><h1>Stream Content Studio</h1><p>Turn your stream footage into social-ready clips.</p></div><div id="account"></div></header>
-  <div id="connect" class="panel notice"><h2>Connect your Twitch account</h2><p>Sign in as <strong>roboticsam</strong> to unlock your private dashboard. Your Twitch credentials never enter this page.</p><a class="button" href="/auth/login">Connect with Twitch</a></div>
+  <div id="connect" class="panel notice"><h2>Connect your Twitch account</h2><p>Sign in as <strong>__OWNER_LOGIN__</strong> to unlock your private dashboard. Your Twitch credentials never enter this page.</p><a class="button" href="/auth/login">Connect with Twitch</a></div>
   <section id="dashboard" class="hidden"><div class="grid">
     <div class="panel"><div class="status"><span id="dot" class="dot"></span><span id="statusText">Not monitoring</span></div><h2 style="margin-top:22px">Live chat signals</h2>
       <p class="small">Record busy chat moments while a stream is live. Those timestamps can guide suggestions when you upload the matching VOD afterward.</p>
-      <label for="streamer">Streamer to monitor</label><input id="streamer" value="roboticsam" placeholder="Enter a Twitch channel name">
+      <label for="streamer">Streamer to monitor</label><input id="streamer" value="__OWNER_LOGIN__" placeholder="Enter a Twitch channel name">
       <div class="two"><div><label for="window">Spike window (seconds)</label><input id="window" type="number" value="30" min="5" max="300"></div><div><label for="minimum">Minimum messages</label><input id="minimum" type="number" value="10" min="1" max="1000"></div></div>
       <div class="two"><div><label for="multiplier">Spike multiplier</label><input id="multiplier" type="number" value="2.5" min="1" max="20" step=".1"></div><div><label for="cooldown">Clip cooldown (seconds)</label><input id="cooldown" type="number" value="120" min="0" max="3600"></div></div>
       <div class="two"><div><label for="duration">Clip duration (seconds)</label><input id="duration" type="number" value="30" min="5" max="60"></div><div><label for="baseline">Baseline window (seconds)</label><input id="baseline" type="number" value="300" min="30" max="3600"></div></div>

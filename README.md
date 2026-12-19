@@ -43,7 +43,7 @@ added.
 
 The upload limit defaults to 500 MB so it remains practical on free hosting. Longer videos should be trimmed locally first during this prototype stage.
 
-For a hosted deployment, set `WEB_REDIRECT_URI` to the exact public callback URL, set the matching redirect URL in the Twitch Developer Console, and add `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET`, and `OWNER_TWITCH_LOGIN` as private service variables. Set `DATABASE_PATH` and `MEDIA_ROOT` to a persistent volume if the host supports one; otherwise uploaded videos and tokens can disappear when the service is redeployed.
+For a hosted deployment, set `WEB_REDIRECT_URI` to the exact public callback URL, set the matching redirect URL in the Twitch Developer Console, and add `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET`, `OWNER_TWITCH_LOGIN`, and `APP_SECRET_KEY` as private service variables. The dashboard refuses to start without `OWNER_TWITCH_LOGIN` and an `APP_SECRET_KEY` of at least 32 random characters; changing `APP_SECRET_KEY` later means reconnecting Twitch, because stored tokens are encrypted with it. Set `DATABASE_PATH` and `MEDIA_ROOT` to a persistent volume if the host supports one; otherwise uploaded videos and tokens can disappear when the service is redeployed.
 
 ## Setup
 
