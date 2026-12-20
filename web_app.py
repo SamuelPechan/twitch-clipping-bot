@@ -28,6 +28,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from chat_watcher import ChatSpikeDetector, ChatWatcher
 from get_streamer import TwitchAPI, TwitchAPIError
 from get_token import DEFAULT_SCOPES, OAuthClient, TokenError
+from stream_recorder import DEFAULT_QUALITY, RecorderError, StreamRecorder
 from vod_studio import (
     VIDEO_EXTENSIONS,
     VideoProcessingError,
@@ -35,6 +36,7 @@ from vod_studio import (
     copy_upload,
     probe_media,
     remove_media,
+    remux_to_mp4,
     render_clip,
 )
 
@@ -58,6 +60,10 @@ DATABASE_PATH = Path(
 MEDIA_ROOT = Path(os.getenv("MEDIA_ROOT", "data/media"))
 UPLOAD_ROOT = MEDIA_ROOT / "uploads"
 RENDER_ROOT = MEDIA_ROOT / "renders"
+MOMENT_ROOT = MEDIA_ROOT / "moments"
+BUFFER_ROOT = MEDIA_ROOT / "buffer"
+RECORD_QUALITY = os.getenv("RECORD_QUALITY", DEFAULT_QUALITY)
+RECORD_BUFFER_SECONDS = int(os.getenv("RECORD_BUFFER_SECONDS", "300"))
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(500 * 1024 * 1024)))
 APP_SECRET = os.getenv("APP_SECRET_KEY", "")
 
@@ -175,6 +181,10 @@ class MediaStore:
             );
             """
         )
+        # Databases created before automatic moments lack this column.
+        vod_columns = {row[1] for row in self.connection.execute("PRAGMA table_info(vods)")}
+        if "moment_json" not in vod_columns:
+            self.connection.execute("ALTER TABLE vods ADD COLUMN moment_json TEXT")
         self.connection.commit()
 
     def add_vod(
@@ -185,11 +195,20 @@ class MediaStore:
         path: Path,
         size_bytes: int,
         duration_seconds: float,
+        moment: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         self.connection.execute(
-            "INSERT INTO vods (id, filename, path, size_bytes, duration_seconds, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (vod_id, filename, str(path), size_bytes, duration_seconds, int(time.time())),
+            "INSERT INTO vods (id, filename, path, size_bytes, duration_seconds, created_at, "
+            "moment_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                vod_id,
+                filename,
+                str(path),
+                size_bytes,
+                duration_seconds,
+                int(time.time()),
+                json.dumps(moment) if moment else None,
+            ),
         )
         self.connection.commit()
         return self.get_vod(vod_id)  # type: ignore[return-value]
@@ -314,6 +333,10 @@ class MonitorRequest(BaseModel):
     minimum_messages: int = Field(default=10, ge=1, le=1000)
     cooldown_seconds: int = Field(default=120, ge=0, le=3600)
     clip_duration_seconds: float = Field(default=30, ge=5, le=60)
+    # Automatic moments: record the stream and save the video around each spike.
+    record_stream: bool = False
+    moment_before_seconds: int = Field(default=40, ge=5, le=120)
+    moment_after_seconds: int = Field(default=15, ge=5, le=60)
 
 
 class RenderRequest(BaseModel):
@@ -329,8 +352,13 @@ token_store = TokenStore(DATABASE_PATH, APP_SECRET)
 media_store = MediaStore(DATABASE_PATH)
 UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
 RENDER_ROOT.mkdir(parents=True, exist_ok=True)
+MOMENT_ROOT.mkdir(parents=True, exist_ok=True)
 oauth_states: set[str] = set()
 monitor_task: asyncio.Task[Any] | None = None
+recorder: StreamRecorder | None = None
+recorder_task: asyncio.Task[Any] | None = None
+moment_tasks: set[asyncio.Task[Any]] = set()
+moment_settings: dict[str, int] = {"before": 40, "after": 15}
 monitor_state: dict[str, Any] = {
     "running": False,
     "target": None,
@@ -338,6 +366,7 @@ monitor_state: dict[str, Any] = {
     "stream_started_at": None,
     "started_at": None,
     "last_error": None,
+    "recording": False,
 }
 activity_log: deque[dict[str, Any]] = deque(maxlen=40)
 
@@ -404,7 +433,100 @@ async def _record_event(event: dict[str, Any]) -> None:
             ),
             message=str(event.get("message") or ""),
         )
+        if recorder is not None and recorder.running:
+            task = asyncio.create_task(_save_moment(recorder, observed_at, event))
+            moment_tasks.add(task)
+            task.add_done_callback(moment_tasks.discard)
     activity_log.appendleft(event)
+
+
+async def _save_moment(
+    active_recorder: StreamRecorder, observed_at: float, spike: dict[str, Any]
+) -> None:
+    """Cut the buffered video around a chat spike and add it to VOD Studio."""
+
+    moment_id = uuid.uuid4().hex
+    ts_path = MOMENT_ROOT / f"{moment_id}.ts"
+    try:
+        captured = await active_recorder.capture(
+            observed_at - moment_settings["before"],
+            observed_at + moment_settings["after"],
+            ts_path,
+        )
+    except RecorderError as exc:
+        await _record_event({"type": "system", "message": f"Could not save moment: {exc}"})
+        return
+
+    # Prefer MP4 for downloads and editing; keep the raw .ts if FFmpeg is missing.
+    path = ts_path
+    mp4_path = MOMENT_ROOT / f"{moment_id}.mp4"
+    try:
+        await asyncio.to_thread(remux_to_mp4, ts_path, mp4_path)
+        ts_path.unlink(missing_ok=True)
+        path = mp4_path
+    except VideoProcessingError as exc:
+        logger.warning("Keeping moment as MPEG-TS; MP4 conversion failed: %s", exc)
+
+    try:
+        duration = (await asyncio.to_thread(probe_media, path))["duration_seconds"]
+    except VideoProcessingError:
+        duration = round(captured.duration_seconds, 3)
+
+    # Where the spike falls inside the saved clip, so Suggest moments can
+    # centre the edit on it.
+    spike_offset = min(max(0.0, observed_at - captured.start), duration)
+    streamer = str(monitor_state.get("target") or "stream")
+    label = time.strftime("%Y-%m-%d %H-%M-%S", time.localtime(observed_at))
+    vod = media_store.add_vod(
+        vod_id=moment_id,
+        filename=f"{streamer} moment {label}{path.suffix}",
+        path=path,
+        size_bytes=path.stat().st_size,
+        duration_seconds=duration,
+        moment={
+            "relative_seconds": round(spike_offset, 3),
+            "recent_messages": int(spike.get("recent_messages", 0)),
+            "baseline_messages_per_second": float(
+                spike.get("baseline_messages_per_second", 0)
+            ),
+        },
+    )
+    await _record_event(
+        {
+            "type": "moment",
+            "vod_id": vod["id"],
+            "message": f"Saved a {round(duration)}s moment to VOD Studio.",
+        }
+    )
+
+
+async def _stop_recorder() -> None:
+    """Stop recording, let pending moment captures finish, then clear the buffer."""
+
+    global recorder, recorder_task
+    if recorder_task and not recorder_task.done():
+        recorder_task.cancel()
+        try:
+            await recorder_task
+        except (asyncio.CancelledError, RecorderError):
+            pass
+    if moment_tasks:
+        await asyncio.wait(set(moment_tasks), timeout=120)
+    if recorder is not None:
+        recorder.cleanup()
+    recorder = None
+    recorder_task = None
+    monitor_state["recording"] = False
+
+
+def _recorder_finished(task: asyncio.Task[Any]) -> None:
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error:
+        monitor_state["last_error"] = f"Stream recording stopped: {error}"
+        logger.error("Stream recording stopped: %s", error)
+    monitor_state["recording"] = False
 
 
 def _parse_twitch_timestamp(value: Any) -> float | None:
@@ -427,6 +549,9 @@ def _task_finished(task: asyncio.Task[Any]) -> None:
         monitor_state["last_error"] = str(error)
         logger.error("The Twitch monitor stopped with an error: %s", error)
     monitor_state["running"] = False
+    # Without chat there are no spikes, so stop recording too.
+    if recorder is not None:
+        asyncio.get_running_loop().create_task(_stop_recorder())
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -500,6 +625,7 @@ async def status(request: Request) -> dict[str, Any]:
         "authenticated": authenticated,
         "user": credentials["user"] if authenticated else None,
         "monitor": monitor_state,
+        "recorder": recorder.status() if recorder else None,
         "activity": list(activity_log),
     }
 
@@ -510,6 +636,8 @@ def _public_vod(vod: dict[str, Any]) -> dict[str, Any]:
         for key, value in vod.items()
     }
     public.pop("path", None)
+    moment_json = public.pop("moment_json", None)
+    public["moment"] = json.loads(moment_json) if moment_json else None
     public["download_url"] = f"/api/vods/{vod['id']}/download"
     public["renders"] = [
         {
@@ -566,6 +694,20 @@ async def scan_vod(request: Request, vod_id: str) -> dict[str, Any]:
     vod = media_store.get_vod(vod_id)
     if not vod or not Path(vod["path"]).exists():
         raise HTTPException(status_code=404, detail="VOD not found.")
+
+    if vod.get("moment_json"):
+        # An automatically saved moment already knows where its spike is.
+        candidates = candidate_windows(
+            vod["duration_seconds"], count=1, activity_points=[json.loads(vod["moment_json"])]
+        )
+        return {
+            "vod_id": vod_id,
+            "mode": "moment",
+            "message": "This clip was saved automatically from a chat spike. The "
+            "suggestion includes the build-up and the reaction.",
+            "candidates": candidates,
+        }
+
     spike_sessions: dict[tuple[str, float], list[dict[str, Any]]] = {}
     for spike in media_store.list_chat_spikes():
         if spike.get("relative_seconds") is None or spike.get("stream_started_at") is None:
@@ -658,7 +800,8 @@ async def download_vod(request: Request, vod_id: str) -> FileResponse:
     vod = media_store.get_vod(vod_id)
     if not vod or not Path(vod["path"]).exists():
         raise HTTPException(status_code=404, detail="VOD not found.")
-    return FileResponse(vod["path"], filename=vod["filename"], media_type="video/mp4")
+    media_type = "video/mp2t" if vod["path"].endswith(".ts") else "video/mp4"
+    return FileResponse(vod["path"], filename=vod["filename"], media_type=media_type)
 
 
 @app.delete("/api/vods/{vod_id}")
@@ -685,7 +828,7 @@ async def download_render(request: Request, render_id: str) -> FileResponse:
 
 @app.post("/api/monitor/start")
 async def start_monitor(request: Request, settings: MonitorRequest) -> dict[str, Any]:
-    global monitor_task
+    global monitor_task, recorder, recorder_task
     credentials = await _require_credentials(request)
     if monitor_task and not monitor_task.done():
         raise HTTPException(status_code=409, detail="A monitor is already running.")
@@ -694,6 +837,16 @@ async def start_monitor(request: Request, settings: MonitorRequest) -> dict[str,
             status_code=400,
             detail="The baseline window must be longer than the spike window.",
         )
+    if settings.record_stream and (
+        settings.moment_before_seconds + settings.moment_after_seconds
+        >= RECORD_BUFFER_SECONDS - 10
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Moments must be shorter than the {RECORD_BUFFER_SECONDS}s recording buffer.",
+        )
+    # A previous monitor may have ended on its own and left a recorder behind.
+    await _stop_recorder()
 
     api = TwitchAPI(CLIENT_ID, credentials["access_token"])
     streamer = settings.streamer.strip()
@@ -738,8 +891,27 @@ async def start_monitor(request: Request, settings: MonitorRequest) -> dict[str,
             ),
             "started_at": int(time.time()),
             "last_error": None,
+            "recording": settings.record_stream,
         }
     )
+    if settings.record_stream:
+        moment_settings.update(
+            before=settings.moment_before_seconds, after=settings.moment_after_seconds
+        )
+        recorder = StreamRecorder(
+            broadcaster["login"],
+            BUFFER_ROOT / uuid.uuid4().hex,
+            quality=RECORD_QUALITY,
+            buffer_seconds=RECORD_BUFFER_SECONDS,
+        )
+        recorder_task = asyncio.create_task(recorder.run())
+        recorder_task.add_done_callback(_recorder_finished)
+        await _record_event(
+            {
+                "type": "system",
+                "message": "Recording the stream. Each chat spike will be saved as a moment.",
+            }
+        )
     monitor_task = asyncio.create_task(watcher.run())
     monitor_task.add_done_callback(_task_finished)
     return {"ok": True, "monitor": monitor_state}
@@ -756,6 +928,7 @@ async def stop_monitor(request: Request) -> dict[str, Any]:
         except asyncio.CancelledError:
             pass
     monitor_task = None
+    await _stop_recorder()
     monitor_state.update(
         {"running": False, "target": None, "live": None, "stream_started_at": None}
     )
@@ -769,6 +942,7 @@ async def logout(request: Request) -> dict[str, bool]:
     if monitor_task and not monitor_task.done():
         monitor_task.cancel()
     monitor_task = None
+    await _stop_recorder()
     token_store.clear()
     request.session.clear()
     monitor_state.update(
@@ -817,6 +991,8 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="two"><div><label for="multiplier">Spike multiplier</label><input id="multiplier" type="number" value="2.5" min="1" max="20" step=".1"></div><div><label for="cooldown">Clip cooldown (seconds)</label><input id="cooldown" type="number" value="120" min="0" max="3600"></div></div>
       <div class="two"><div><label for="duration">Clip duration (seconds)</label><input id="duration" type="number" value="30" min="5" max="60"></div><div><label for="baseline">Baseline window (seconds)</label><input id="baseline" type="number" value="300" min="30" max="3600"></div></div>
       <label class="check"><input id="clipping" type="checkbox"> Enable actual Twitch clip requests</label><p class="small">Leave this off while testing. Twitch clips must also be enabled for the target channel.</p>
+      <label class="check"><input id="record" type="checkbox" checked> Record the stream and save each spike to VOD Studio</label><p class="small">Keeps the last few minutes of the live stream on disk and saves the video around every chat spike. Only record channels you own or have permission to clip.</p>
+      <div class="two"><div><label for="before">Seconds before spike</label><input id="before" type="number" value="40" min="5" max="120"></div><div><label for="after">Seconds after spike</label><input id="after" type="number" value="15" min="5" max="60"></div></div>
       <div class="actions"><button id="start">Start monitoring</button><button id="stop" class="danger" disabled>Stop</button><button id="logout" class="secondary">Disconnect</button></div>
     </div>
     <div class="panel"><h2>Current activity</h2><p id="targetInfo">No channel selected.</p><ul id="activity"><li>No activity yet.</li></ul></div>
@@ -833,11 +1009,12 @@ function setVisible(id, visible) { $(id).classList.toggle('hidden', !visible); }
 function eventText(item) { if (item.type === 'spike') return `Chat spike: ${item.recent_messages} messages`; if (item.type === 'clip') return `Clip requested: ${item.edit_url || item.clip_id}`; return item.message || item.type; }
 let selectedVodId = null;
 let libraryLoaded = false;
+let lastMomentCount = 0;
 function formatBytes(bytes) { if (!bytes) return '0 B'; const units=['B','KB','MB','GB']; const index=Math.min(Math.floor(Math.log(bytes)/Math.log(1024)), units.length-1); return `${(bytes/1024**index).toFixed(index ? 1 : 0)} ${units[index]}`; }
 function renderVods(vods) {
   const library=$('vodLibrary'); library.replaceChildren();
   if (!vods.length) { library.innerHTML='<p class="muted">No videos uploaded yet.</p>'; return; }
-  vods.forEach(vod => { const card=document.createElement('div'); card.className='vod-card'; const title=document.createElement('h3'); title.textContent=vod.filename; const meta=document.createElement('p'); meta.className='small muted'; meta.textContent=`${formatBytes(vod.size_bytes)} · ${Math.round(vod.duration_seconds)} seconds`; const actions=document.createElement('div'); actions.className='actions'; const scan=document.createElement('button'); scan.className='secondary'; scan.textContent='Suggest moments'; scan.onclick=()=>scanVod(vod.id, card); const download=document.createElement('a'); download.className='button'; download.href=vod.download_url; download.textContent='Download source'; const remove=document.createElement('button'); remove.className='danger'; remove.textContent='Delete'; remove.onclick=()=>deleteVod(vod.id); actions.append(scan,download,remove); card.append(title,meta,actions); const downloads=document.createElement('div'); downloads.className='download-list'; (vod.renders||[]).forEach(rendered=>{ const link=document.createElement('a'); link.href=rendered.download_url; link.textContent=`Download ${rendered.orientation} clip`; downloads.append(link); }); card.append(downloads); library.append(card); });
+  vods.forEach(vod => { const card=document.createElement('div'); card.className='vod-card'; const title=document.createElement('h3'); title.textContent=(vod.moment ? '⚡ ' : '') + vod.filename; const meta=document.createElement('p'); meta.className='small muted'; meta.textContent=`${formatBytes(vod.size_bytes)} · ${Math.round(vod.duration_seconds)} seconds`; const actions=document.createElement('div'); actions.className='actions'; const scan=document.createElement('button'); scan.className='secondary'; scan.textContent='Suggest moments'; scan.onclick=()=>scanVod(vod.id, card); const download=document.createElement('a'); download.className='button'; download.href=vod.download_url; download.textContent='Download source'; const remove=document.createElement('button'); remove.className='danger'; remove.textContent='Delete'; remove.onclick=()=>deleteVod(vod.id); actions.append(scan,download,remove); card.append(title,meta,actions); const downloads=document.createElement('div'); downloads.className='download-list'; (vod.renders||[]).forEach(rendered=>{ const link=document.createElement('a'); link.href=rendered.download_url; link.textContent=`Download ${rendered.orientation} clip`; downloads.append(link); }); card.append(downloads); library.append(card); });
 }
 async function refreshVods() { const response=await fetch('/api/vods'); if(response.ok) renderVods((await response.json()).vods); }
 async function deleteVod(vodId) { if(!confirm('Delete this VOD and its rendered clips?')) return; const response=await fetch(`/api/vods/${vodId}`,{method:'DELETE'}); if(!response.ok){alert((await response.json()).detail||'Could not delete VOD.');return;} if(selectedVodId===vodId) cancelEditor(); await refreshVods(); }
@@ -847,7 +1024,9 @@ function render(data) {
   if (!data.authenticated) { libraryLoaded=false; return; }
   $('account').textContent = `Connected as @${data.user.login}`;
   const running = data.monitor.running; $('dot').classList.toggle('on', running); $('statusText').textContent = running ? `Monitoring ${data.monitor.target}` : 'Not monitoring';
-  $('targetInfo').textContent = running ? `${data.monitor.target} · ${data.monitor.live ? 'live' : 'currently offline'}` : 'No channel selected.';
+  const rec = data.recorder; const recText = rec ? (rec.receiving ? ` · recording (${Math.round(rec.buffered_seconds)}s buffered)` : ' · waiting for stream video') : '';
+  $('targetInfo').textContent = running ? `${data.monitor.target} · ${data.monitor.live ? 'live' : 'currently offline'}${recText}` : 'No channel selected.';
+  const moments = data.activity.filter(item => item.type === 'moment').length; if (moments !== lastMomentCount) { lastMomentCount = moments; if (libraryLoaded) refreshVods(); }
   $('start').disabled = running; $('stop').disabled = !running;
   const activity = $('activity'); activity.replaceChildren();
   (data.activity.length ? data.activity : [{time:'',message:'No activity yet.'}]).forEach(item => { const li=document.createElement('li'); const strong=document.createElement('strong'); strong.textContent=item.time ? `${item.time} ` : ''; li.append(strong, document.createTextNode(eventText(item))); activity.appendChild(li); });
@@ -857,7 +1036,7 @@ async function refresh() { const response = await fetch('/api/status'); render(a
 async function uploadVod(event) { event.preventDefault(); const file=$('vodFile').files[0]; if(!file){$('uploadStatus').textContent='Choose a video first.';return;} const form=new FormData(); form.append('file',file); $('uploadStatus').textContent='Uploading and checking the video…'; const response=await fetch('/api/vods/upload',{method:'POST',body:form}); const data=await response.json(); if(!response.ok){$('uploadStatus').textContent=data.detail||'Upload failed.';return;} $('uploadStatus').textContent='Uploaded. Choose Suggest moments below.'; $('uploadForm').reset(); await refreshVods(); }
 async function renderClip() { if(!selectedVodId){$('renderStatus').textContent='Choose a VOD first.';return;} $('renderStatus').textContent='Rendering with FFmpeg…'; const payload={start_seconds:Number($('clipStart').value),duration_seconds:Number($('clipLength').value),orientation:$('orientation').value,caption:$('caption').value}; const response=await fetch(`/api/vods/${selectedVodId}/render`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}); const data=await response.json(); if(!response.ok){$('renderStatus').textContent=data.detail||'Render failed.';return;} $('renderStatus').innerHTML=`Finished. <a href="${data.render.download_url}">Download your clip</a>`; await refreshVods(); }
 function cancelEditor() { selectedVodId=null; $('editor').classList.add('hidden'); $('renderStatus').textContent=''; }
-async function start() { const payload={streamer:$('streamer').value,enable_clipping:$('clipping').checked,spike_window_seconds:Number($('window').value),baseline_window_seconds:Number($('baseline').value),spike_multiplier:Number($('multiplier').value),minimum_messages:Number($('minimum').value),cooldown_seconds:Number($('cooldown').value),clip_duration_seconds:Number($('duration').value)}; const response=await fetch('/api/monitor/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}); if(!response.ok) alert((await response.json()).detail || 'Could not start monitor.'); await refresh(); }
+async function start() { const payload={streamer:$('streamer').value,enable_clipping:$('clipping').checked,spike_window_seconds:Number($('window').value),baseline_window_seconds:Number($('baseline').value),spike_multiplier:Number($('multiplier').value),minimum_messages:Number($('minimum').value),cooldown_seconds:Number($('cooldown').value),clip_duration_seconds:Number($('duration').value),record_stream:$('record').checked,moment_before_seconds:Number($('before').value),moment_after_seconds:Number($('after').value)}; const response=await fetch('/api/monitor/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}); if(!response.ok) alert((await response.json()).detail || 'Could not start monitor.'); await refresh(); }
 async function stop() { await fetch('/api/monitor/stop',{method:'POST'}); await refresh(); }
 async function logout() { await fetch('/api/logout',{method:'POST'}); await refresh(); }
 $('start').addEventListener('click', start); $('stop').addEventListener('click', stop); $('logout').addEventListener('click', logout); refresh(); setInterval(refresh, 5000);

@@ -25,6 +25,7 @@ VIDEO_EXTENSIONS = {
     ".webm",
     ".avi",
     ".m4v",
+    ".ts",
 }
 
 
@@ -432,6 +433,43 @@ def render_clip(
         "start_seconds": round(start, 3),
         "duration_seconds": output_metadata["duration_seconds"],
     }
+
+
+def remux_to_mp4(source: Path, output: Path) -> None:
+    """Repackage a captured MPEG-TS moment as MP4 without re-encoding."""
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _run(
+            [
+                "ffmpeg",
+                "-y",
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-fflags",
+                "+genpts+discardcorrupt",
+                "-i",
+                str(source),
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0?",
+                "-c",
+                "copy",
+                "-avoid_negative_ts",
+                "make_zero",
+                "-movflags",
+                "+faststart",
+                str(output),
+            ]
+        )
+    except VideoProcessingError:
+        output.unlink(missing_ok=True)
+        raise
+    if not output.exists() or output.stat().st_size == 0:
+        output.unlink(missing_ok=True)
+        raise VideoProcessingError("FFmpeg did not produce an MP4 for this moment.")
 
 
 def copy_upload(source, destination: Path, max_bytes: int) -> int:

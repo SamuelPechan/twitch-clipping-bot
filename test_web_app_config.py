@@ -73,6 +73,31 @@ class WebAppConfigTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("ok", result.stdout)
 
+    def test_existing_database_gains_moment_column(self) -> None:
+        code = (
+            "import os, sqlite3; "
+            "db = os.environ['DATABASE_PATH']; "
+            "con = sqlite3.connect(db); "
+            "con.execute('CREATE TABLE vods (id TEXT PRIMARY KEY, filename TEXT NOT NULL, "
+            "path TEXT NOT NULL, size_bytes INTEGER NOT NULL, duration_seconds REAL NOT NULL, "
+            "created_at INTEGER NOT NULL)'); "
+            "con.execute(\"INSERT INTO vods VALUES ('old', 'a.mp4', 'a.mp4', 1, 10.0, 0)\"); "
+            "con.commit(); con.close(); "
+            "import web_app; "
+            "assert web_app.media_store.get_vod('old')['moment_json'] is None; "
+            "vod = web_app.media_store.add_vod(vod_id='new', filename='b.mp4', path='b.mp4', "
+            "size_bytes=1, duration_seconds=50.0, moment={'relative_seconds': 40, 'recent_messages': 30}); "
+            "public = web_app._public_vod(vod); "
+            "assert public['moment']['relative_seconds'] == 40, public; "
+            "assert 'moment_json' not in public; "
+            "print('ok')"
+        )
+        result = _import_web_app(
+            {"APP_SECRET_KEY": STRONG_SECRET, "OWNER_TWITCH_LOGIN": "someone"}, code
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ok", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

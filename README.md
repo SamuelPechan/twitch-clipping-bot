@@ -16,6 +16,7 @@ A free-first Python prototype for turning streamer footage into social-ready cli
 - Vertical 9:16 or landscape 16:9 FFmpeg rendering
 - Optional caption/hook overlay
 - Downloadable rendered clips
+- Automatic moments: while monitoring, the live stream is buffered with Streamlink and the video around every chat spike is saved to VOD Studio, ready to render
 
 The first VOD Studio intentionally does not call a paid AI service. Its moment suggestions are evenly distributed starting points, and its caption field is a simple overlay. This gives us a working free media pipeline before adding a local or hosted highlight model, automatic transcription, Google Drive export, billing, or mobile support.
 
@@ -44,6 +45,14 @@ added.
 The upload limit defaults to 500 MB so it remains practical on free hosting. Longer videos should be trimmed locally first during this prototype stage.
 
 For a hosted deployment, set `WEB_REDIRECT_URI` to the exact public callback URL, set the matching redirect URL in the Twitch Developer Console, and add `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET`, `OWNER_TWITCH_LOGIN`, and `APP_SECRET_KEY` as private service variables. The dashboard refuses to start without `OWNER_TWITCH_LOGIN` and an `APP_SECRET_KEY` of at least 32 random characters; changing `APP_SECRET_KEY` later means reconnecting Twitch, because stored tokens are encrypted with it. Set `DATABASE_PATH` and `MEDIA_ROOT` to a persistent volume if the host supports one; otherwise uploaded videos and tokens can disappear when the service is redeployed.
+
+## Automatic moments
+
+Tick **Record the stream and save each spike to VOD Studio** before starting the monitor. While the channel is live, the app keeps the last few minutes of video on disk (`RECORD_BUFFER_SECONDS`, default 300) using Streamlink. When chat spikes, it saves the video from `Seconds before spike` to `Seconds after spike` as a new item in VOD Studio, marked with ⚡. Choose **Suggest moments** on it to get an edit window centred on the reaction, then render as usual.
+
+- Recording needs no Twitch permission beyond a public stream, but only record channels you own or have permission to clip.
+- FFmpeg converts saved moments to MP4. Without FFmpeg they are kept as `.ts` files, which still download and play in VLC.
+- The buffer is deleted when monitoring stops. At 720p60 a 5-minute buffer uses roughly 200-300 MB of disk.
 
 ## Setup
 
