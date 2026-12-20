@@ -117,6 +117,12 @@ class StreamRecorderTests(unittest.TestCase):
         self.assertGreaterEqual(finished_at, 1050.0)
 
     def test_run_records_from_a_subprocess_and_cleanup_removes_buffer(self) -> None:
+        # The selector loop is what `uvicorn --reload` uses on Windows.
+        for loop_factory in (asyncio.new_event_loop, asyncio.SelectorEventLoop):
+            with self.subTest(loop_factory=loop_factory):
+                self.check_subprocess_recording(loop_factory)
+
+    def check_subprocess_recording(self, loop_factory) -> None:
         packets = 50
         command = [
             sys.executable,
@@ -144,7 +150,11 @@ class StreamRecorderTests(unittest.TestCase):
             except asyncio.CancelledError:
                 pass
 
-        asyncio.run(scenario())
+        loop = loop_factory()
+        try:
+            loop.run_until_complete(scenario())
+        finally:
+            loop.close()
         self.assertEqual(sum(chunk.size_bytes for chunk in recorder._chunks), TS_PACKET_SIZE * packets)
         self.assertFalse(recorder.running)
         recorder.cleanup()

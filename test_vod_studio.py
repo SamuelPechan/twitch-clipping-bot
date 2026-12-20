@@ -168,8 +168,12 @@ class VODStudioTests(unittest.TestCase):
                 start_seconds=0,
                 duration_seconds=2,
                 orientation="vertical",
+                # Characters that are special to FFmpeg filters.
+                caption="100% real: it's \\ fine",
             )
 
+            # A warning means a fallback dropped the edit.
+            self.assertIsNone(result["warning"])
             self.assertGreater(result["size_bytes"], 0)
             self.assertGreater(result["duration_seconds"], 0)
             self.assertGreater(probe_media(output)["duration_seconds"], 0)

@@ -791,7 +791,10 @@ async def render_vod(
         caption=settings.caption.strip(),
         size_bytes=metadata["size_bytes"],
     )
-    return {"render": render | {"download_url": f"/api/renders/{render_id}/download"}}
+    return {
+        "render": render | {"download_url": f"/api/renders/{render_id}/download"},
+        "warning": metadata["warning"],
+    }
 
 
 @app.get("/api/vods/{vod_id}/download")
@@ -1034,7 +1037,7 @@ function render(data) {
 }
 async function refresh() { const response = await fetch('/api/status'); render(await response.json()); }
 async function uploadVod(event) { event.preventDefault(); const file=$('vodFile').files[0]; if(!file){$('uploadStatus').textContent='Choose a video first.';return;} const form=new FormData(); form.append('file',file); $('uploadStatus').textContent='Uploading and checking the video…'; const response=await fetch('/api/vods/upload',{method:'POST',body:form}); const data=await response.json(); if(!response.ok){$('uploadStatus').textContent=data.detail||'Upload failed.';return;} $('uploadStatus').textContent='Uploaded. Choose Suggest moments below.'; $('uploadForm').reset(); await refreshVods(); }
-async function renderClip() { if(!selectedVodId){$('renderStatus').textContent='Choose a VOD first.';return;} $('renderStatus').textContent='Rendering with FFmpeg…'; const payload={start_seconds:Number($('clipStart').value),duration_seconds:Number($('clipLength').value),orientation:$('orientation').value,caption:$('caption').value}; const response=await fetch(`/api/vods/${selectedVodId}/render`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}); const data=await response.json(); if(!response.ok){$('renderStatus').textContent=data.detail||'Render failed.';return;} $('renderStatus').innerHTML=`Finished. <a href="${data.render.download_url}">Download your clip</a>`; await refreshVods(); }
+async function renderClip() { if(!selectedVodId){$('renderStatus').textContent='Choose a VOD first.';return;} $('renderStatus').textContent='Rendering with FFmpeg…'; const payload={start_seconds:Number($('clipStart').value),duration_seconds:Number($('clipLength').value),orientation:$('orientation').value,caption:$('caption').value}; const response=await fetch(`/api/vods/${selectedVodId}/render`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}); const data=await response.json(); if(!response.ok){$('renderStatus').textContent=data.detail||'Render failed.';return;} $('renderStatus').innerHTML=`Finished. <a href="${data.render.download_url}">Download your clip</a>`; if(data.warning) $('renderStatus').append(` Warning: ${data.warning}`); await refreshVods(); }
 function cancelEditor() { selectedVodId=null; $('editor').classList.add('hidden'); $('renderStatus').textContent=''; }
 async function start() { const payload={streamer:$('streamer').value,enable_clipping:$('clipping').checked,spike_window_seconds:Number($('window').value),baseline_window_seconds:Number($('baseline').value),spike_multiplier:Number($('multiplier').value),minimum_messages:Number($('minimum').value),cooldown_seconds:Number($('cooldown').value),clip_duration_seconds:Number($('duration').value),record_stream:$('record').checked,moment_before_seconds:Number($('before').value),moment_after_seconds:Number($('after').value)}; const response=await fetch('/api/monitor/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}); if(!response.ok) alert((await response.json()).detail || 'Could not start monitor.'); await refresh(); }
 async function stop() { await fetch('/api/monitor/stop',{method:'POST'}); await refresh(); }

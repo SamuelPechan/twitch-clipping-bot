@@ -20,7 +20,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
+import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from collections.abc import Callable
@@ -149,26 +151,50 @@ class StreamRecorder:
             self._running = False
 
     async def _record_once(self) -> None:
+        # Plain subprocess plus reader threads, not asyncio's subprocess API:
+        # `uvicorn --reload` on Windows uses an event loop without support for it.
         try:
-            process = await asyncio.create_subprocess_exec(
-                *self.command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+            process = subprocess.Popen(
+                self.command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
             )
         except FileNotFoundError as exc:
-            raise RecorderError(
-                "Streamlink is not installed. Run: python -m pip install streamlink"
-            ) from exc
+            raise RecorderError(f"Could not start the recorder: {exc}") from exc
 
-        stderr_task = asyncio.create_task(process.stderr.read())  # type: ignore[union-attr]
+        loop = asyncio.get_running_loop()
+        reader = asyncio.StreamReader()
+        stderr_parts: list[bytes] = []
+
+        def pump_stdout() -> None:
+            try:
+                while data := process.stdout.read1(256 * 1024):  # type: ignore[union-attr]
+                    loop.call_soon_threadsafe(reader.feed_data, data)
+                loop.call_soon_threadsafe(reader.feed_eof)
+            except RuntimeError:
+                pass  # The event loop closed while the app was shutting down.
+
+        def pump_stderr() -> None:
+            stderr_parts.append(process.stderr.read())  # type: ignore[union-attr]
+
+        threads = [
+            threading.Thread(target=target, daemon=True) for target in (pump_stdout, pump_stderr)
+        ]
+        for thread in threads:
+            thread.start()
         try:
-            await self.consume(process.stdout)  # type: ignore[arg-type]
+            await self.consume(reader)
         finally:
-            if process.returncode is None:
+            if process.poll() is None:
                 process.kill()
-            await process.wait()
-            stderr = (await stderr_task).decode("utf-8", "replace").strip()
+            process.wait()
+            for thread in threads:
+                thread.join(timeout=5)
+            process.stdout.close()  # type: ignore[union-attr]
+            process.stderr.close()  # type: ignore[union-attr]
 
+        stderr = b"".join(stderr_parts).decode("utf-8", "replace").strip()
         if stderr:
             # Streamlink exits with "No playable streams found" while offline.
             self.last_error = stderr.splitlines()[-1][:300]

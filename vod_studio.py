@@ -8,10 +8,14 @@ replaceable function that can later use a local model or an API.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 from pathlib import Path
 from typing import Any
+
+
+logger = logging.getLogger(__name__)
 
 
 class VideoProcessingError(RuntimeError):
@@ -373,10 +377,13 @@ def render_clip(
         video_filter += (
             f",drawtext=fontfile='{_filter_path(font_file)}'"
             f":textfile='{_filter_path(caption_file)}'"
+            # Treat the caption as plain text; otherwise "%" starts a filter code.
+            ":expansion=none"
             ":fontcolor=white:fontsize=38:line_spacing=8:" 
             "x=(w-text_w)/2:y=h-text_h-70:box=1:boxcolor=black@0.65:boxborderw=18"
         )
 
+    warning: str | None = None
     command = _render_command(
         source,
         output,
@@ -403,10 +410,17 @@ def render_clip(
                     include_audio=False,
                 )
             )
+            warning = "The audio could not be processed, so this clip is silent."
+            logger.warning("Rendered without audio: %s", audio_error)
         except VideoProcessingError as video_error:
             output.unlink(missing_ok=True)
             try:
                 _run(_copy_command(source, output, start=start, duration=duration))
+                warning = (
+                    "FFmpeg could not edit this video, so this is an unedited copy "
+                    "without the chosen format or caption."
+                )
+                logger.warning("Fell back to an unedited copy: %s", video_error)
             except VideoProcessingError as copy_error:
                 raise VideoProcessingError(
                     "FFmpeg could not render this video. "
@@ -432,6 +446,7 @@ def render_clip(
         "orientation": orientation,
         "start_seconds": round(start, 3),
         "duration_seconds": output_metadata["duration_seconds"],
+        "warning": warning,
     }
 
 
